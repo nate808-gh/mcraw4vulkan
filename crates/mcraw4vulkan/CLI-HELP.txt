@@ -1,0 +1,105 @@
+mcraw4vulkan
+GPU decoding of MotionCam RAW video
+
+Options and flags
+  --clear-all-thumbnails          --cpu
+  --create-thumbnails [FOLDER]    --custom-vignette-map PROFILE.json
+  --default                       --export FILE.mcraw
+  --export-422 FILE.mcraw         --export-422-folder FOLDER
+  --export-folder FOLDER          --export-proxy FILE.mcraw
+  --export-proxy-folder FOLDER    --gpu
+  --gyroflow-project FILE.mcraw   --gyroflow-project-folder FOLDER
+  --help (-h)                     --lensprofile LENS.json
+  --metadata FILE.mcraw           --mountpoint FOLDER (macOS DNG)
+  --no-overlay                    --no-vig-correction
+  --no-vsync                      --optimized
+  --output OUTPUT                 --output-location FOLDER
+  --pipe-example FILE.mcraw       --restore-defaults
+  --rolling-shutter MS            --version (-V)
+  --vsync                         --with-overlay
+  --with-sound                    --with-vig-correction
+
+General
+  mcraw4vulkan --help
+  mcraw4vulkan --version
+
+  -h and help also show help. -V shows the version.
+
+Display
+  mcraw4vulkan display FILE.mcraw
+  mcraw4vulkan display --with-sound FILE.mcraw
+  mcraw4vulkan display --no-vsync --no-overlay FILE.mcraw
+
+  Playback defaults to --vsync and --with-overlay. Sound requires --vsync.
+  Press F to toggle fullscreen.
+
+DNG
+  mcraw4vulkan dng FILE.mcraw
+  mcraw4vulkan dng unmount FILE.mcraw
+  mcraw4vulkan dng unmount all
+
+  Mount a virtual DNG folder. Press Ctrl-C to unmount.
+  On macOS, --mountpoint FOLDER selects an absolute mount path.
+
+Pipe
+  mcraw4vulkan pipe --help
+  mcraw4vulkan pipe FILE.mcraw
+  mcraw4vulkan pipe --output OUTPUT FILE.mcraw
+  mcraw4vulkan pipe --metadata FILE.mcraw
+  mcraw4vulkan pipe --pipe-example FILE.mcraw
+
+  OUTPUT sets the base filename. For raw video on stdout, pipe or redirect it.
+  Diagnostics go to stderr.
+  --metadata prints JSON. --pipe-example prints an example command.
+
+Movie exports
+  mcraw4vulkan pipe --export FILE.mcraw
+  mcraw4vulkan pipe --export-422 FILE.mcraw
+  mcraw4vulkan pipe --export-proxy FILE.mcraw
+
+Folder exports
+  mcraw4vulkan pipe --export-folder FOLDER
+  mcraw4vulkan pipe --export-422-folder FOLDER
+  mcraw4vulkan pipe --export-proxy-folder FOLDER
+
+  Export recordings directly inside FOLDER.
+
+Output location
+  mcraw4vulkan pipe --output-location FOLDER
+  mcraw4vulkan pipe --output-location FOLDER --export FILE.mcraw
+
+  Select and save the parent folder for exports. The default is your home.
+
+Gyroflow
+  mcraw4vulkan pipe --gyroflow-project --lensprofile LENS.json FILE.mcraw
+  mcraw4vulkan pipe --gyroflow-project-folder --lensprofile LENS.json FOLDER
+  mcraw4vulkan pipe --gyroflow-project --lensprofile LENS.json --rolling-shutter MS FILE.mcraw
+  mcraw4vulkan pipe --gyroflow-project --lensprofile LENS.json --output-location FOLDER FILE.mcraw
+
+  Uses embedded gyro data or a matching .gcsv file. Readout defaults to 0 ms.
+  macOS always saves projects to $HOME/mcraw4vulkan/gyroflow_projects.
+
+Custom vignette
+  mcraw4vulkan display --with-vig-correction --custom-vignette-map PROFILE.json FILE.mcraw
+  mcraw4vulkan dng --custom-vignette-map PROFILE.json FILE.mcraw
+  mcraw4vulkan pipe --custom-vignette-map PROFILE.json --export-proxy FILE.mcraw
+
+  Correction defaults off for Display and on for DNG and Pipe.
+  --no-vig-correction also disables the custom map.
+
+Thumbnails
+  mcraw4vulkan --create-thumbnails
+  mcraw4vulkan --create-thumbnails FOLDER
+  mcraw4vulkan --clear-all-thumbnails
+
+  Without FOLDER, create thumbnails for the active playlist.
+
+Optimizer
+  mcraw4vulkan optimizer FILE.mcraw
+  mcraw4vulkan optimizer --restore-defaults
+
+Common options
+  mcraw4vulkan display --cpu --optimized FILE.mcraw
+
+  Display, DNG mounts, movies, raw output, metadata and recipes use --gpu
+  and --default. Use --cpu for CPU decoding or --optimized for saved settings.

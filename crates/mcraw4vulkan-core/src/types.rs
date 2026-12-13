@@ -43,17 +43,25 @@ impl FrameDimensions {
     }
 }
 
+/// Type 6 stores pairs of parity blocks. Binned recordings may carry a trailer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Type6Layout {
+    pub row_stride: u32,
+    pub is_binned: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FramePayloadLayout {
     CompressedRawcodecType7,
-    BinnedRaw16Type6 { row_stride: u32 },
+    Raw16Type6(Type6Layout),
 }
 
 impl FramePayloadLayout {
     pub const fn label(self) -> &'static str {
         match self {
             Self::CompressedRawcodecType7 => "compressed_rawcodec_type7",
-            Self::BinnedRaw16Type6 { .. } => "binned_raw16_type6",
+            Self::Raw16Type6(layout) if layout.is_binned => "binned_raw16_type6",
+            Self::Raw16Type6(_) => "unbinned_raw16_type6",
         }
     }
 
@@ -62,16 +70,13 @@ impl FramePayloadLayout {
     }
 
     pub const fn supports_native_gpu_decode(self) -> bool {
-        matches!(
-            self,
-            Self::CompressedRawcodecType7 | Self::BinnedRaw16Type6 { .. }
-        )
+        matches!(self, Self::CompressedRawcodecType7 | Self::Raw16Type6(_))
     }
 
     pub const fn unsupported_gpu_decode_message(self) -> Option<&'static str> {
         match self {
             Self::CompressedRawcodecType7 => None,
-            Self::BinnedRaw16Type6 { .. } => None,
+            Self::Raw16Type6(_) => None,
         }
     }
 }
@@ -110,19 +115,6 @@ impl FrameRate {
         }
     }
 
-    pub fn from_audio_timing(
-        frame_count: u64,
-        sample_rate_hz: u32,
-        samples_per_channel: u64,
-    ) -> Option<Self> {
-        if frame_count == 0 || sample_rate_hz == 0 || samples_per_channel == 0 {
-            return None;
-        }
-
-        let numerator = frame_count.checked_mul(u64::from(sample_rate_hz))?;
-        Some(Self::new(numerator, samples_per_channel).reduced())
-    }
-
     pub const fn is_valid(self) -> bool {
         self.denominator != 0
     }
@@ -146,25 +138,6 @@ impl FrameRate {
         }
 
         Some(self.numerator as f64 / self.denominator as f64)
-    }
-
-    pub fn rounded_millifps(self) -> Option<u64> {
-        if self.denominator == 0 {
-            return None;
-        }
-
-        let numerator = u128::from(self.numerator);
-        let denominator = u128::from(self.denominator);
-        let scaled = numerator.checked_mul(1_000)?;
-        let rounded = scaled.checked_add(denominator / 2)? / denominator;
-
-        u64::try_from(rounded).ok()
-    }
-
-    pub fn as_three_decimal_string(self) -> Option<String> {
-        let millifps = self.rounded_millifps()?;
-
-        Some(format!("{}.{:03}", millifps / 1_000, millifps % 1_000))
     }
 
     pub fn duration_us_for_frame_count(self, frame_count: u64) -> Option<u64> {
@@ -361,9 +334,20 @@ pub fn read_metadata_header(input: &[u8]) -> Option<MetadataHeader> {
     })
 }
 
+/// Mapping of stored pixel footprints into the full sensor array in unrotated coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SensorRegistration {
+    pub full: FrameDimensions,
+    pub original: FrameDimensions,
+    pub origin: [u32; 2],
+    pub spacing: [u32; 2],
+    pub stored: FrameDimensions,
+}
+
 /// Source and output coordinates are distinct: reconciliation never rewrites JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedFrameGeometry {
+    pub sensor_registration: Option<SensorRegistration>,
     pub declared: FrameDimensions,
     pub encoded: Option<FrameDimensions>,
     pub effective: FrameDimensions,

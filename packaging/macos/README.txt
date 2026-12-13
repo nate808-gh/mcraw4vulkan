@@ -1,11 +1,12 @@
-mcraw4vulkan 0.9.7 Beta macOS — FSKit DNG mounts
+mcraw4vulkan 0.9.8 Beta macOS — FSKit DNG mounts
 
 End-user setup
 Install the official macFUSE 5.4.0 package from https://macfuse.github.io/, then
 mcraw4vulkan.pkg. Enable the normal macFUSE File System Extension if macOS requests
 it. Mount / Mount All creates real per-clip directories under $HOME/mcraw4vulkan.
-FFmpeg is optional and checked only for movie export; preview and DNG mounting do
-not require it. No kernel-extension setup, developer tools, shell exports, client
+Movie and proxy exports require FFmpeg. Gyroflow projects require FFmpeg and
+Gyroflow. Preview and DNG mounting run independently. No kernel-extension
+setup, developer tools, shell exports, client
 selection or package-manager dependency recipe is required by the packaged app.
 
 The application uses one macFUSE FUSE3 callback bridge with backend=fskit always

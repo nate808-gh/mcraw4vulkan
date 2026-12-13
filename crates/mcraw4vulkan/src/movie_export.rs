@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use mcraw4vulkan_vignette::CustomVignetteProfile;
 
 use crate::cli::{ComputeBackendChoice, SettingsSourceChoice};
 use crate::pipe_example::{self, CommandTarget, ProresEncoder};
@@ -19,6 +20,23 @@ use crate::{PIPE_PRORES_FILE_SUFFIX, PIPE_PRORES_SIDECAR_SUFFIX, PipeExampleFact
 
 pub mod gyroflow_project;
 use gyroflow_project::{ProjectJob, ProjectSettings};
+#[cfg(target_os = "macos")]
+mod direct_output;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicationMode {
+    ExistingNoReplace,
+    #[cfg(target_os = "macos")]
+    DirectExclusive,
+}
+
+#[derive(Debug)]
+struct PreparedRoot {
+    _marker: Option<fs::File>,
+    root: PipeOutputRoot,
+    #[cfg(target_os = "macos")]
+    publication: PublicationMode,
+}
 
 pub const FFMPEG_PRORES_UNAVAILABLE: &str = "FFmpeg ProRes Encoding not found on this system. \"Export Movie\" will not function without FFmpeg Vulkan or VideoToolbox Encoding.";
 
@@ -95,12 +113,227 @@ pub enum ProducerLocation {
 
 #[derive(Debug, Clone)]
 pub struct ExportRequest {
+    pub custom_vignette: Option<CustomVignetteProfile>,
+    pub output_root: PipeOutputRoot,
     pub output_kind: ExportOutputKind,
     pub inputs: ExportInputs,
     pub options: ExportOptions,
     pub producer: ProducerLocation,
     /// A GUI session choice, never a new persistent setting or CLI option.
     pub ffmpeg: Option<PathBuf>,
+}
+
+/// Freeze the output root when admitting the request. DNG mounts have their own resolver.
+pub fn pipe_output_root(parent: Option<&Path>) -> Result<PathBuf> {
+    match parent {
+        Some(parent) => {
+            ensure!(
+                parent.is_absolute(),
+                "PIPE output parent must be absolute: {}",
+                parent.display()
+            );
+            Ok(parent.join("mcraw4vulkan"))
+        }
+        None => Ok(std::path::absolute(
+            crate::dng_mount::default_dng_shared_mount_root()?,
+        )?),
+    }
+}
+
+const ROOT_MARKER: &str = ".mcraw4vulkan-output-id";
+const ROOT_ID_LEN: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipeOutputRoot {
+    Default(PathBuf),
+    Selected { path: PathBuf, id: String },
+}
+
+impl PipeOutputRoot {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Default(path) | Self::Selected { path, .. } => path,
+        }
+    }
+
+    fn verify(&self) -> Result<Option<fs::File>> {
+        match self {
+            Self::Default(path) => {
+                require_output_parent(path.parent().context("PIPE output root has no parent")?)?;
+                Ok(None)
+            }
+            Self::Selected { path, id } => {
+                let (observed, marker) = open_root_marker(&path.join(ROOT_MARKER))
+                    .with_context(|| unavailable_root(path))?;
+                ensure!(observed == *id, "{}", unavailable_root(path));
+                Ok(Some(marker))
+            }
+        }
+    }
+
+    fn prepare(&self, destination: &Path) -> Result<Option<PreparedRoot>> {
+        self.prepare_with(destination, false)
+    }
+
+    fn prepare_with(&self, destination: &Path, movie: bool) -> Result<Option<PreparedRoot>> {
+        let marker = self.verify()?;
+        if let Self::Default(path) = self {
+            create_output_directory(path)?;
+        }
+        let publication = if movie {
+            prepare_destination_with(destination, true)?
+        } else {
+            prepare_destination(destination)?;
+            PublicationMode::ExistingNoReplace
+        };
+        let _ = publication;
+        Ok(Some(PreparedRoot {
+            _marker: marker,
+            root: self.clone(),
+            #[cfg(target_os = "macos")]
+            publication,
+        }))
+    }
+}
+
+fn unavailable_root(path: &Path) -> String {
+    format!(
+        "Cannot verify PIPE output folder {}. Reconnect the drive or reselect the folder.",
+        path.display()
+    )
+}
+
+pub fn admitted_output_root(parent: Option<&Path>, id: Option<&str>) -> Result<PipeOutputRoot> {
+    let path = pipe_output_root(parent)?;
+    if parent.is_none() {
+        return Ok(PipeOutputRoot::Default(path));
+    }
+    let id = id.with_context(|| unavailable_root(&path))?.to_owned();
+    let selected = PipeOutputRoot::Selected { path, id };
+    selected.verify()?;
+    Ok(selected)
+}
+
+fn open_root_marker(marker: &Path) -> std::io::Result<(String, fs::File)> {
+    use std::io::{Error, ErrorKind};
+
+    if !fs::symlink_metadata(marker)?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "PIPE root marker is not a regular file",
+        ));
+    }
+    let mut file = fs::File::open(marker)?;
+    let mut id = String::new();
+    (&mut file)
+        .take(ROOT_ID_LEN as u64 + 1)
+        .read_to_string(&mut id)?;
+    if id.len() != ROOT_ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "invalid PIPE root marker",
+        ));
+    }
+    Ok((id, file))
+}
+
+/// Explicit selection can adopt an existing export directory. Only selection
+/// may create its identity. A concurrent selector adopts the same winning ID.
+pub fn validate_output_parent(path: &Path) -> Result<(PathBuf, String)> {
+    let parent = std::path::absolute(path)?;
+    let root = pipe_output_root(Some(&parent))?;
+    let establish = || -> Result<String> {
+        require_output_parent(&parent)?;
+        create_output_directory(&root)?;
+        let publication = publication_probe(&root, true)?;
+        let marker = root.join(ROOT_MARKER);
+        #[cfg(target_os = "macos")]
+        if publication == PublicationMode::DirectExclusive {
+            // Preserve the same random token format; only its installation differs.
+            let token = tempfile::Builder::new()
+                .prefix("")
+                .rand_bytes(ROOT_ID_LEN)
+                .tempfile_in(&root)?;
+            let id = token
+                .path()
+                .file_name()
+                .and_then(OsStr::to_str)
+                .context("invalid temporary root marker name")?;
+            return create_direct_marker(&marker, id);
+        }
+        let _ = publication;
+        match open_root_marker(&marker) {
+            Ok((id, _)) => return Ok(id),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        // Use the randomly generated temporary basename as a volume-portable
+        // token. Atomic no-replace also protects pre-existing marker contents.
+        let mut staged = tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(ROOT_ID_LEN)
+            .tempfile_in(&root)?;
+        let id = staged
+            .path()
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("invalid temporary root marker name")?
+            .to_owned();
+        staged.write_all(id.as_bytes())?;
+        staged.as_file().sync_all()?;
+        match staged.persist_noclobber(&marker) {
+            Ok(_) => Ok(id),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Ok(open_root_marker(&marker)?.0)
+            }
+            Err(e) => Err(e.error.into()),
+        }
+    };
+    let id = establish().with_context(|| unavailable_root(&root))?;
+    Ok((parent, id))
+}
+
+#[cfg(target_os = "macos")]
+fn create_direct_marker(marker: &Path, id: &str) -> Result<String> {
+    match fs::File::create_new(marker) {
+        Ok(mut file) => {
+            file.write_all(id.as_bytes())?;
+            file.sync_all()?;
+            direct_output::verify_identity(&file, marker)?;
+            let (observed, _) = open_root_marker(marker)?;
+            ensure!(observed == id, "PIPE root marker changed during creation");
+            Ok(observed)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another selector may have acquired the name but not completed its token.
+            for attempt in 0..20 {
+                match open_root_marker(marker) {
+                    Ok((id, file)) => {
+                        file.sync_all()?;
+                        direct_output::verify_identity(&file, marker)?;
+                        return Ok(id);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData && attempt < 19 => {
+                        thread::sleep(POLL);
+                    }
+                    Err(e) => return Err(e).context("PIPE root marker is incomplete or invalid"),
+                }
+            }
+            unreachable!("bounded marker retry returns on its final attempt")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn require_output_parent(parent: &Path) -> Result<()> {
+    ensure!(
+        fs::metadata(parent)
+            .with_context(|| format!("cannot access PIPE output parent {}", parent.display()))?
+            .is_dir(),
+        "PIPE output parent is not a directory: {}",
+        parent.display()
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +372,7 @@ pub struct ExportRow {
     pub started: bool,
     pub outcome: Option<Outcome>,
     pub reason: String,
+    pub project: Option<gyroflow_project::ProjectFacts>,
     pub duplicate_selections: usize,
 }
 impl ExportRow {
@@ -264,12 +498,36 @@ impl ExportResult {
             started: false,
             outcome: None,
             reason: String::new(),
+            project: None,
             duplicate_selections: 0,
         });
         index
     }
+    fn report_project_failure(&mut self, row: usize, error: &anyhow::Error) {
+        if let Some(project) = &mut self.snapshot.rows[row].project {
+            project.reason = error.to_string();
+        }
+    }
+    fn report_teardown_failure(&mut self, row: usize) {
+        if let Some(project) = &mut self.snapshot.rows[row].project {
+            if !project.reason.is_empty() {
+                project.reason.push(' ');
+            }
+            project
+                .reason
+                .push_str("Inspect the job directory after teardown failed.");
+        }
+    }
     fn record(&mut self, row: usize, outcome: Outcome, reason: String) {
+        if let Some(project) = &mut self.snapshot.rows[row].project {
+            if project.reason.is_empty() && matches!(outcome, Outcome::Failed | Outcome::Skipped) {
+                project.reason = "Check the project preparation details.".into();
+            }
+        }
         let reason = self.record_result(row, outcome, reason);
+        if self.snapshot.rows[row].project.is_some() {
+            tracing::debug!(source = %self.snapshot.rows[row].source.display(), detail = %reason, "Gyroflow result");
+        }
         self.snapshot.rows[row].outcome = Some(outcome);
         self.snapshot.rows[row].reason = reason;
     }
@@ -325,7 +583,7 @@ impl ExportHandle {
         // Resolve the admitted snapshot before the worker starts. Later CWD or
         // playlist changes cannot redirect sibling-motion or profile lookup.
         let cwd = std::env::current_dir()?;
-        request.lens_profile = absolute(&request.lens_profile, &cwd);
+        request.lens_profile = request.lens_profile.map(|p| absolute(&p, &cwd));
         request.inputs = match request.inputs {
             ExportInputs::Files(paths) => {
                 ExportInputs::Files(paths.into_iter().map(|p| absolute(&p, &cwd)).collect())
@@ -433,7 +691,7 @@ enum JobOutput {
         movie: PathBuf,
         json: PathBuf,
     },
-    Project(ProjectJob),
+    Project(Box<ProjectJob>),
 }
 
 #[derive(Debug)]
@@ -473,6 +731,7 @@ fn absolute(path: &Path, cwd: &Path) -> PathBuf {
 
 fn plan(
     paths: Vec<PathBuf>,
+    custom_vignette: Option<&CustomVignetteProfile>,
     cwd: &Path,
     dest: &Path,
     output_kind: ExportOutputKind,
@@ -524,7 +783,7 @@ fn plan(
                 has_audio,
                 recovery_message,
                 geometry_handoff,
-            } = crate::pipe_cli::pipe_export_facts_for_input(&source, || {
+            } = crate::pipe_cli::pipe_export_facts_for_input(&source, custom_vignette, || {
                 cancel.load(Ordering::Relaxed)
             })?;
             // Retain this one preparation warning in the existing job status/report.
@@ -858,7 +1117,7 @@ impl ExportProcess {
     fn capture(mut process: ProcessHandle, capture_stdout: bool, progress: bool) -> Result<Self> {
         let mut stderr = match Drain::start(
             process.stderr.take().expect("spawn configured stderr pipe"),
-            false,
+            progress && !capture_stdout,
         ) {
             Ok(reader) => reader,
             Err(error) => {
@@ -944,6 +1203,9 @@ impl ExportProcess {
     }
     fn diagnostics(&self) -> String {
         self.stderr.text()
+    }
+    fn progress(&self) -> &Drain {
+        self.stdout.as_ref().unwrap_or(&self.stderr)
     }
 }
 
@@ -1048,6 +1310,15 @@ fn check_ffmpeg(path: &Path, producer: &Path, cancel: &AtomicBool) -> Result<Pro
     check_ffmpeg_with_query(|args| probe(path, producer, args, cancel))
 }
 
+#[cfg(target_os = "macos")]
+fn supports_fd_output(protocols: &str) -> bool {
+    protocols
+        .lines()
+        .skip_while(|line| line.trim() != "Output:")
+        .skip(1)
+        .any(|line| line.trim() == "fd")
+}
+
 fn owned_directory(destination: &Path) -> Result<PathBuf> {
     for _ in 0..100 {
         let sequence = ATTEMPT.fetch_add(1, Ordering::Relaxed);
@@ -1058,13 +1329,33 @@ fn owned_directory(destination: &Path) -> Result<PathBuf> {
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).context("cannot create owned export directory"),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "cannot create owned export directory in {}",
+                        destination.display()
+                    )
+                });
+            }
         }
     }
     bail!("could not allocate an exclusive export directory")
 }
 
+fn create_output_directory(path: &Path) -> Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(e) => Err(e)
+            .with_context(|| format!("cannot create PIPE output directory {}", path.display())),
+    }
+}
+
 fn prepare_destination(destination: &Path) -> Result<()> {
+    prepare_destination_with(destination, false).map(|_| ())
+}
+
+fn prepare_destination_with(destination: &Path, movie: bool) -> Result<PublicationMode> {
     for record in
         crate::dng_mount_registry::DngMountRegistry::from_default_path()?.all_owned_records()?
     {
@@ -1089,9 +1380,15 @@ fn prepare_destination(destination: &Path) -> Result<()> {
             destination.display()
         );
     }
-    fs::create_dir_all(destination).context("cannot create export destination")?;
+    create_output_directory(destination)?;
+    publication_probe(destination, movie)
+        .with_context(|| format!("cannot publish in {}", destination.display()))
+}
+
+fn publication_probe(destination: &Path, movie: bool) -> Result<PublicationMode> {
+    let _ = movie;
     let directory = owned_directory(destination)?;
-    let check = (|| -> Result<()> {
+    let check = (|| -> Result<PublicationMode> {
         let source = directory.join("publication-check-a");
         let second = directory.join("publication-check-b");
         let final_path = directory.join("publication-check-final");
@@ -1100,8 +1397,31 @@ fn prepare_destination(destination: &Path) -> Result<()> {
             .create_new(true)
             .open(&source)?
             .write_all(b"export readiness")?;
-        crate::pipe_cli::publish_movie_no_replace(&source, &final_path)
-            .context("destination does not support required no-replace hard-link publication")?;
+        let publication = crate::pipe_cli::publish_movie_no_replace(&source, &final_path);
+        #[cfg(target_os = "macos")]
+        if movie
+            && publication.as_ref().is_err_and(|e| {
+                e.chain()
+                    .filter_map(|e| e.downcast_ref::<std::io::Error>())
+                    .any(|e| e.raw_os_error() == Some(45))
+            })
+        {
+            let mut file = fs::File::create_new(&final_path)?;
+            file.write_all(b"export readiness")?;
+            file.sync_all()?;
+            ensure!(
+                fs::File::create_new(&final_path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists),
+                "destination failed exclusive creation check"
+            );
+            ensure!(
+                fs::read(&final_path)? == b"export readiness",
+                "destination failed readback check"
+            );
+            direct_output::verify_identity(&file, &final_path)?;
+            return Ok(PublicationMode::DirectExclusive);
+        }
+        publication.context("destination does not support required no-replace publication")?;
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1117,7 +1437,7 @@ fn prepare_destination(destination: &Path) -> Result<()> {
                 && !source.try_exists()?,
             "destination failed no-replace publication check"
         );
-        Ok(())
+        Ok(PublicationMode::ExistingNoReplace)
     })();
     fs::remove_dir_all(&directory).with_context(|| {
         format!(
@@ -1129,6 +1449,24 @@ fn prepare_destination(destination: &Path) -> Result<()> {
 }
 
 struct JobFiles {
+    cleanup_pending: std::cell::Cell<bool>,
+    #[cfg(target_os = "macos")]
+    publication: PublicationMode,
+    #[cfg(target_os = "macos")]
+    validated_sidecar: Option<Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    direct_movie: Option<direct_output::DirectMovieOutput>,
+    #[cfg(target_os = "macos")]
+    acquired_movie: bool,
+    #[cfg(target_os = "macos")]
+    movie_completed: bool,
+    #[cfg(target_os = "macos")]
+    completed_outputs: Option<(
+        direct_output::CompletedOutput,
+        direct_output::CompletedOutput,
+    )>,
+    custom_vignette_file: Option<PathBuf>,
+    owns_projection_tracks: bool,
     job: Job,
     directory: PathBuf,
     video: PathBuf,
@@ -1182,6 +1520,21 @@ impl JobFiles {
         let paths = crate::pipe_cli::pipe_sidecar_paths(&job.source, &directory);
         match paths {
             Ok((wav, sidecar)) => Ok(Self {
+                cleanup_pending: std::cell::Cell::new(true),
+                #[cfg(target_os = "macos")]
+                publication: PublicationMode::ExistingNoReplace,
+                #[cfg(target_os = "macos")]
+                validated_sidecar: None,
+                #[cfg(target_os = "macos")]
+                direct_movie: None,
+                #[cfg(target_os = "macos")]
+                acquired_movie: false,
+                #[cfg(target_os = "macos")]
+                movie_completed: false,
+                #[cfg(target_os = "macos")]
+                completed_outputs: None,
+                owns_projection_tracks: false,
+                custom_vignette_file: None,
                 video: if job.project().is_some() {
                     directory
                         .join(job.source.file_name().expect("validated name"))
@@ -1248,9 +1601,26 @@ impl JobFiles {
             }
         }
     }
+    fn stage_custom_vignette(&mut self, profile: &CustomVignetteProfile) -> Result<()> {
+        let path = self.directory.join("custom-vignette.json");
+        let mut file = fs::File::create_new(&path).with_context(|| {
+            format!(
+                "could not stage custom vignette profile at {}",
+                path.display()
+            )
+        })?;
+        self.custom_vignette_file = Some(path);
+        file.write_all(profile.json_bytes())
+            .context("could not write job-owned custom vignette profile")
+    }
     fn cleanup(&self) -> Result<()> {
         if self.job.project().is_some() {
             return gyroflow_project::cleanup(self);
+        }
+        // Consume cleanup ownership before attempting deletion, including on partial failure.
+        // A later teardown must not act on a pathname that another process can recreate.
+        if !self.cleanup_pending.replace(false) {
+            return Ok(());
         }
         fs::remove_dir_all(&self.directory).with_context(|| {
             format!(
@@ -1259,10 +1629,13 @@ impl JobFiles {
             )
         })
     }
-    fn validate(&self, encoded_frames: Option<u64>) -> Result<()> {
-        let value = serde_json::from_slice(
-            &fs::read(&self.sidecar).context("producer JSON is missing or unreadable")?,
-        )?;
+    fn validate(&mut self, encoded_frames: Option<u64>) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            self.validated_sidecar = None;
+        }
+        let bytes = fs::read(&self.sidecar).context("producer JSON is missing or unreadable")?;
+        let value = serde_json::from_slice(&bytes)?;
         let contract = crate::validate_pipe_sidecar_v4(&value)?;
         ensure!(
             contract.frame_width == self.job.facts.width
@@ -1305,12 +1678,110 @@ impl JobFiles {
             );
         }
         ensure!(
-            fs::metadata(&self.video)?.is_file() && fs::metadata(&self.video)?.len() > 0,
+            fs::metadata(self.encoded_path())?.is_file()
+                && fs::metadata(self.encoded_path())?.len() > 0,
             "encoder did not produce a video MOV"
         );
+        #[cfg(target_os = "macos")]
+        if self.publication == PublicationMode::DirectExclusive {
+            self.validated_sidecar = Some(bytes);
+        }
         Ok(())
     }
-    fn publish(&self) -> Result<()> {
+    fn encoded_path(&self) -> &Path {
+        #[cfg(target_os = "macos")]
+        if !self.job.has_audio {
+            if let Some(movie) = &self.direct_movie {
+                return movie.path();
+            }
+        }
+        &self.video
+    }
+
+    fn retained_notice(&self, reason: String) -> String {
+        #[cfg(target_os = "macos")]
+        if self.acquired_movie && !self.movie_completed {
+            return format!(
+                "{reason}\nAn incomplete movie may remain: {}",
+                self.job.movie_paths().0.display()
+            );
+        }
+        reason
+    }
+
+    #[cfg(target_os = "macos")]
+    fn acquire_movie(&mut self) -> Result<()> {
+        let output = direct_output::DirectMovieOutput::create(self.job.movie_paths().0)?;
+        self.acquired_movie = true;
+        self.direct_movie = Some(output);
+        Ok(())
+    }
+
+    fn configure_output(&mut self, command: &mut Command, remux: bool) -> Result<bool> {
+        #[cfg(target_os = "macos")]
+        if self.publication == PublicationMode::DirectExclusive && (remux || !self.job.has_audio) {
+            if self.direct_movie.is_none() {
+                self.acquire_movie()?;
+            }
+            command
+                .args([
+                    "-progress",
+                    "pipe:2",
+                    "-nostats",
+                    "-f",
+                    "mov",
+                    "-fd",
+                    "1",
+                    "fd:",
+                ])
+                .stdout(
+                    self.direct_movie
+                        .as_mut()
+                        .expect("acquired movie")
+                        .ffmpeg_output()?,
+                );
+            return Ok(false);
+        }
+        command
+            .args(["-progress", "pipe:1", "-nostats"])
+            .arg(if remux { &self.mux } else { &self.video })
+            .stdout(Stdio::piped());
+        Ok(true)
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(movie) = self.direct_movie.take() {
+            let movie = movie.finish()?;
+            self.movie_completed = true;
+            let json = (|| {
+                let bytes = self
+                    .validated_sidecar
+                    .take()
+                    .context("validated producer JSON is missing")?;
+                direct_output::CompletedOutput::write_json(self.job.movie_paths().1, &bytes)
+            })()
+            .with_context(|| {
+                format!(
+                    "Movie created, but JSON sidecar failed: {}",
+                    self.job.movie_paths().1.display()
+                )
+            })?;
+            movie.verify().with_context(|| {
+                format!(
+                    "Completed movie verification failed: {}",
+                    self.job.movie_paths().0.display()
+                )
+            })?;
+            json.verify().with_context(|| {
+                format!(
+                    "Completed JSON verification failed: {}",
+                    self.job.movie_paths().1.display()
+                )
+            })?;
+            self.completed_outputs = Some((movie, json));
+            return Ok(());
+        }
         let (final_movie, final_json) = self.job.movie_paths();
         let movie = if self.job.has_audio {
             &self.mux
@@ -1341,18 +1812,25 @@ enum VideoEncoding {
 }
 
 struct RunnerConfig {
+    custom_vignette: Option<CustomVignetteProfile>,
+    // Keep the verified volume open through job cleanup and final publication.
+    _output_marker: Option<PreparedRoot>,
     producer: PathBuf,
     ffmpeg: PathBuf,
     encoder: VideoEncoding,
-    project: Option<ProjectSettings>,
+    project: Option<gyroflow_project::ProjectTools>,
     cancel: Arc<AtomicBool>,
     cwd: PathBuf,
     options: ExportOptions,
     overlap_remux: bool,
 }
 
-fn producer_args(source: &Path, options: ExportOptions) -> Vec<OsString> {
-    vec![
+fn producer_args(
+    source: &Path,
+    options: ExportOptions,
+    custom_vignette: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args = vec![
         "pipe".into(),
         match options.backend {
             ComputeBackendChoice::Gpu => "--gpu",
@@ -1366,9 +1844,14 @@ fn producer_args(source: &Path, options: ExportOptions) -> Vec<OsString> {
             "--no-vig-correction"
         }
         .into(),
-        // Source is absolute, so even a basename beginning with '-' is literal.
-        source.as_os_str().to_owned(),
-    ]
+    ];
+    if let Some(profile) = custom_vignette {
+        args.push("--custom-vignette-map".into());
+        args.push(profile.as_os_str().to_owned());
+    }
+    // Source is absolute, so even a basename beginning with '-' is literal.
+    args.push(source.as_os_str().to_owned());
+    args
 }
 
 struct VideoSlot {
@@ -1387,21 +1870,53 @@ impl VideoSlot {
             ready: false,
         };
         let started = (|| -> Result<()> {
+            if slot.files.job.project().is_none() {
+                if let Some(root) = &config._output_marker {
+                    root.root.verify()?;
+                    #[cfg(target_os = "macos")]
+                    {
+                        slot.files.publication = root.publication;
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if slot.files.publication == PublicationMode::DirectExclusive
+                && !slot.files.job.has_audio
+            {
+                slot.files.acquire_movie()?;
+            }
             // Windows ChildStdout -> Stdio adds a std-owned raw-byte relay.
             // Pass synchronous pipe endpoints directly to the two processes.
             #[cfg(windows)]
             let (reader, writer) = std::io::pipe().context("could not create video pipe")?;
+            if let Some(profile) = &config.custom_vignette {
+                slot.files.stage_custom_vignette(profile)?;
+            }
             let mut command = Command::new(&config.producer);
             configure_process(&mut command);
             command.env_remove("MCRAW4VULKAN_PREPARED_GEOMETRY");
+            #[cfg(target_os = "macos")]
+            command.env_remove(crate::pipe_cli::MANAGED_SIDECARS_ENV);
             if let Some(evidence) = &slot.files.job.geometry_handoff {
                 command.env("MCRAW4VULKAN_PREPARED_GEOMETRY", evidence);
             }
             command
-                .args(producer_args(&slot.files.job.source, config.options))
+                .args(producer_args(
+                    &slot.files.job.source,
+                    config.options,
+                    slot.files.custom_vignette_file.as_deref(),
+                ))
                 .current_dir(&slot.files.directory)
                 .stdin(Stdio::null())
                 .stderr(Stdio::piped());
+            #[cfg(target_os = "macos")]
+            if slot.files.publication == PublicationMode::DirectExclusive {
+                crate::pipe_cli::configure_managed_sidecars(
+                    &mut command,
+                    &slot.files.job.source,
+                    &slot.files.directory,
+                )?;
+            }
             #[cfg(windows)]
             command.stdout(writer);
             #[cfg(not(windows))]
@@ -1450,28 +1965,27 @@ impl VideoSlot {
                     }
                     _ => bail!("export request/encoder mismatch"),
                 })
-                .args(["-progress", "pipe:1", "-nostats"])
-                .arg(&slot.files.video)
                 .stdin(reader)
-                .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            let capture_stdout = slot.files.configure_output(&mut command, false)?;
             let process = command.spawn();
             // Command owns its configured stdin handle, including on spawn failure.
             drop(command);
             slot.encoder = Some(ExportProcess::capture(
                 process.context("could not start FFmpeg encoder")?,
-                true,
+                capture_stdout,
                 true,
             )?);
             Ok(())
         })();
         if let Err(error) = started {
+            let notice = slot.files.retained_notice(format!("{error:#}"));
             slot.stop()
-                .context(format!("{error:#}; partial-start teardown failed"))?;
+                .context(format!("{notice}; partial-start teardown failed"))?;
             slot.files
                 .cleanup()
-                .context(format!("{error:#}; partial-start cleanup failed"))?;
-            return Err(error);
+                .context(format!("{notice}; partial-start cleanup failed"))?;
+            return Err(error).context(notice);
         }
         Ok(slot)
     }
@@ -1538,16 +2052,24 @@ impl VideoSlot {
                 }
             }
             self.stop()?;
-            bail!(
+            let detail = anyhow!(
                 "video stage failed (producer {p:?}, encoder {e:?})\n{}\n{}",
                 self.producer.as_ref().unwrap().diagnostics(),
                 self.encoder.as_ref().unwrap().diagnostics()
             );
+            if self.files.job.project().is_some() {
+                return Err(detail).context(if e.is_some_and(|status| !status.success()) {
+                    "The analysis encoder failed."
+                } else {
+                    "The PIPE video producer failed."
+                });
+            }
+            return Err(detail);
         }
         if p.is_some() && e.is_some() {
             producer.finish(false)?;
             encoder.finish(false)?;
-            let frames = encoder.stdout.as_ref().and_then(|d| lock(&d.state).frames);
+            let frames = lock(&encoder.progress().state).frames;
             self.files.validate(frames)?;
             self.ready = true;
             return Ok(true);
@@ -1557,8 +2079,7 @@ impl VideoSlot {
     fn encode_fps(&self) -> Option<f64> {
         self.encoder
             .as_ref()
-            .and_then(|e| e.stdout.as_ref())
-            .and_then(|d| lock(&d.state).fps)
+            .and_then(|e| lock(&e.progress().state).fps)
     }
     fn status_text(&self) -> String {
         if self.ready {
@@ -1571,6 +2092,7 @@ impl VideoSlot {
 }
 
 struct FinalizerSlot {
+    recovery: Option<gyroflow_project::recovery::Recovery>,
     files: JobFiles,
     process: Option<ExportProcess>,
     project: Option<ProjectSettings>,
@@ -1579,10 +2101,16 @@ struct FinalizerSlot {
 
 impl FinalizerSlot {
     fn start(files: JobFiles, config: &RunnerConfig) -> Result<Self> {
+        let settings = files
+            .job
+            .project()
+            .zip(config.project.as_ref())
+            .map(|(job, tools)| job.settings(tools));
         let mut slot = Self {
+            recovery: None,
             files,
             process: None,
-            project: config.project.clone(),
+            project: settings,
             started: Instant::now(),
         };
         if let Some(settings) = &slot.project {
@@ -1596,34 +2124,35 @@ impl FinalizerSlot {
                 }
             }
         } else if slot.files.job.has_audio {
-            let mut command = ffmpeg_command(&config.ffmpeg, &config.producer);
-            command
-                .args(pipe_example::remux_args(
-                    &slot.files.job.facts,
-                    &slot.files.video,
-                    &slot.files.wav,
-                ))
-                .args(["-progress", "pipe:1", "-nostats"])
-                .arg(&slot.files.mux)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            match command.spawn() {
-                Ok(process) => match ExportProcess::capture(process, true, true) {
-                    Ok(process) => slot.process = Some(process),
-                    Err(error) => {
-                        drop(command);
-                        slot.files
-                            .cleanup()
-                            .context("remux reader startup cleanup failed")?;
-                        return Err(error);
-                    }
-                },
+            let started = (|| -> Result<ExportProcess> {
+                if let Some(root) = &config._output_marker {
+                    root.root.verify()?;
+                }
+                let mut command = ffmpeg_command(&config.ffmpeg, &config.producer);
+                command
+                    .args(pipe_example::remux_args(
+                        &slot.files.job.facts,
+                        &slot.files.video,
+                        &slot.files.wav,
+                    ))
+                    .stderr(Stdio::piped());
+                let capture_stdout = slot.files.configure_output(&mut command, true)?;
+                let process = command.spawn();
+                drop(command);
+                ExportProcess::capture(
+                    process.context("cannot start FFmpeg remux")?,
+                    capture_stdout,
+                    true,
+                )
+            })();
+            match started {
+                Ok(process) => slot.process = Some(process),
                 Err(error) => {
-                    drop(command);
+                    let notice = slot.files.retained_notice(format!("{error:#}"));
                     slot.files
                         .cleanup()
-                        .context("remux startup cleanup failed")?;
-                    return Err(error).context("cannot start FFmpeg remux");
+                        .context(format!("{notice}; remux startup cleanup failed"))?;
+                    return Err(error).context(notice);
                 }
             }
         }
@@ -1635,7 +2164,7 @@ impl FinalizerSlot {
         }
         Ok(())
     }
-    fn poll(&mut self, after_remux: impl FnOnce()) -> Result<bool> {
+    fn poll(&mut self, config: Option<&RunnerConfig>, after_remux: impl FnOnce()) -> Result<bool> {
         if let Some(process) = &mut self.process {
             if self.project.is_some() {
                 let duration = self.files.job.frames as f64
@@ -1650,29 +2179,120 @@ impl FinalizerSlot {
                 return Ok(false);
             };
             process.finish(false)?;
-            ensure!(
-                status.success(),
-                "finalizer failed: {status}\n{}",
-                process.diagnostics()
-            );
+            if !status.success() {
+                if self.project.is_some() {
+                    let diagnostics = gyroflow_project::validation_diagnostics(process);
+                    return Err(anyhow!("finalizer failed: {status}\n{diagnostics}"))
+                        .context("Gyroflow exited unexpectedly.");
+                }
+                bail!("finalizer failed: {status}\n{}", process.diagnostics());
+            }
         }
         if let Some(settings) = &self.project {
-            if let Err(error) = gyroflow_project::validate_project(&self.files, settings) {
-                bail!(
-                    "{error:#}\n{}",
-                    self.process
-                        .as_ref()
-                        .map(ExportProcess::diagnostics)
-                        .unwrap_or_default()
-                );
+            if let Err(error) =
+                gyroflow_project::validate_project(&self.files, settings, self.recovery.as_ref())
+            {
+                let diagnostics = self
+                    .process
+                    .as_ref()
+                    .map(gyroflow_project::validation_diagnostics)
+                    .unwrap_or_default();
+                let initial = format!("{error:#}\n{diagnostics}");
+                if let Some(config) = config.filter(|_| {
+                    self.recovery.is_none()
+                        && error.is::<gyroflow_project::NoOffsets>()
+                        && diagnostics
+                            .lines()
+                            .filter(|s| {
+                                s.contains("Optical sync: sync point") && s.contains("left out")
+                            })
+                            .count()
+                            >= 3
+                }) {
+                    match gyroflow_project::recovery::attempt(
+                        &mut self.files,
+                        settings,
+                        config,
+                        &initial,
+                    ) {
+                        Ok((settings, process, recovery)) => {
+                            self.project = Some(settings);
+                            self.process = Some(process);
+                            self.recovery = Some(recovery);
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            let cause = format!("Projection recovery failed — {e}");
+                            return Err(e)
+                                .context(format!(
+                                    "{initial}\n{}",
+                                    gyroflow_project::sync_handoff(&self.files)
+                                ))
+                                .context(cause);
+                        }
+                    }
+                }
+                let cause = error.to_string();
+                let details = if self.recovery.is_some() {
+                    diagnostics
+                } else {
+                    format!(
+                        "{diagnostics}\n{}",
+                        gyroflow_project::sync_handoff(&self.files)
+                    )
+                };
+                return Err(error).context(details).context(cause);
             }
             after_remux();
-            gyroflow_project::publish(&self.files)?;
+            gyroflow_project::publish(&self.files, || {
+                config.is_some_and(|cfg| cfg.cancel.load(Ordering::Relaxed))
+            })?;
         } else {
+            if let Some(config) = config {
+                if let Some(root) = &config._output_marker {
+                    root.root.verify()?;
+                }
+                #[cfg(target_os = "macos")]
+                if self.files.publication == PublicationMode::DirectExclusive {
+                    ensure!(!config.cancel.load(Ordering::Relaxed), "Export canceled.");
+                }
+            }
             after_remux();
             self.files.publish()?;
         }
+        if self.project.is_none() {
+            if let Some(config) = config {
+                if let Some(root) = &config._output_marker {
+                    root.root.verify()?;
+                }
+                #[cfg(target_os = "macos")]
+                if self.files.publication == PublicationMode::DirectExclusive {
+                    ensure!(!config.cancel.load(Ordering::Relaxed), "Export canceled.");
+                }
+            }
+        }
         self.files.cleanup()?;
+        #[cfg(target_os = "macos")]
+        if let Some((movie, json)) = &self.files.completed_outputs {
+            if let Some(config) = config {
+                if let Some(root) = &config._output_marker {
+                    root.root.verify()?;
+                }
+                ensure!(!config.cancel.load(Ordering::Relaxed), "Export canceled.");
+            }
+            movie.verify().with_context(|| {
+                format!(
+                    "Completed movie verification failed: {}",
+                    self.files.job.movie_paths().0.display()
+                )
+            })?;
+            json.verify().with_context(|| {
+                format!(
+                    "Completed JSON verification failed: {}",
+                    self.files.job.movie_paths().1.display()
+                )
+            })?;
+        }
         Ok(true)
     }
 }
@@ -1703,6 +2323,23 @@ fn batch_blocker(error: &anyhow::Error) -> bool {
         .any(|s| format!("{error:#}").contains(s))
 }
 
+fn creation_outcome(_error: &anyhow::Error, _config: &RunnerConfig, _project: bool) -> Outcome {
+    #[cfg(target_os = "macos")]
+    if !_project
+        && _config
+            ._output_marker
+            .as_ref()
+            .is_some_and(|root| root.publication == PublicationMode::DirectExclusive)
+        && _error
+            .chain()
+            .filter_map(|e| e.downcast_ref::<std::io::Error>())
+            .any(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+    {
+        return Outcome::Skipped;
+    }
+    Outcome::Failed
+}
+
 fn run_batch(
     request: ExportRequest,
     cancel: Arc<AtomicBool>,
@@ -1712,17 +2349,19 @@ fn run_batch(
     let mut pending_rows = Vec::new();
     let setup = (|| -> Result<(RunnerConfig, VecDeque<Job>)> {
         let cwd = std::env::current_dir()?;
-        let destination = absolute(
-            &crate::dng_mount::default_dng_shared_mount_root()?
-                .join(request.output_kind.directory_name()),
-            &cwd,
-        );
+        request.output_root.verify()?;
+        let destination = request
+            .output_root
+            .path()
+            .join(request.output_kind.directory_name());
         result.snapshot.destination = destination.clone();
         let paths = discover(request.inputs, &cancel)?;
         result.snapshot.total = paths.len();
         ensure!(!paths.is_empty(), "no .mcraw files to export");
+        let custom_vignette = request.custom_vignette.filter(|_| request.options.vignette);
         let jobs = plan(
             paths,
+            custom_vignette.as_ref(),
             &cwd,
             &destination,
             request.output_kind,
@@ -1740,9 +2379,26 @@ fn run_batch(
         result.needs_ffmpeg = false;
         result.checked_ffmpeg = Some(ffmpeg.clone());
         ensure!(!cancel.load(Ordering::Relaxed), "Export canceled.");
-        prepare_destination(&destination)?;
+        let marker = request.output_root.prepare_with(&destination, true)?;
+        #[cfg(target_os = "macos")]
+        if marker
+            .as_ref()
+            .is_some_and(|root| root.publication == PublicationMode::DirectExclusive)
+        {
+            ensure!(
+                supports_fd_output(&probe(
+                    &ffmpeg,
+                    &producer,
+                    &["-hide_banner", "-protocols"],
+                    &cancel
+                )?),
+                "This FFmpeg installation cannot export to this drive. Install FFmpeg with file descriptor support."
+            );
+        }
         Ok((
             RunnerConfig {
+                custom_vignette,
+                _output_marker: marker,
                 producer,
                 ffmpeg,
                 encoder: VideoEncoding::Prores(encoder),
@@ -1804,12 +2460,15 @@ fn run_schedule(
             break;
         }
         if !result.snapshot.destination.is_dir() {
-            result.problem = Some("destination is no longer accessible".into());
+            result.problem = Some(format!(
+                "destination is no longer accessible: {}",
+                result.snapshot.destination.display()
+            ));
             break;
         }
         if let Some(slot) = &mut finalizer {
             let project_row = slot.files.job.project().map(|_| slot.files.job.row);
-            match slot.poll(|| {
+            match slot.poll(Some(&config), || {
                 // Publication/cleanup still own this slot; the remux stage has ended.
                 if let Some(row) = project_row {
                     gyroflow_project::event(
@@ -1824,30 +2483,76 @@ fn run_schedule(
                 Ok(false) => {}
                 Ok(true) => {
                     let slot = finalizer.take().unwrap();
+                    #[cfg(target_os = "macos")]
+                    if slot.files.publication == PublicationMode::DirectExclusive
+                        && cancel.load(Ordering::Relaxed)
+                    {
+                        result.record(
+                            slot.files.job.row,
+                            Outcome::Canceled,
+                            format!(
+                                "Export canceled after output completion: {}",
+                                slot.files.job.movie_paths().0.display()
+                            ),
+                        );
+                        continue;
+                    }
                     let reason = if let Some(project) = slot.files.job.project() {
                         gyroflow_project::event(
                             &mut result.snapshot,
                             slot.files.job.row,
                             gyroflow_project::ProjectStage::Created,
                         );
-                        format!(
-                            "Gyroflow project created: {}",
-                            project.destination.display()
-                        )
+                        let facts = result.snapshot.rows[slot.files.job.row]
+                            .project
+                            .as_mut()
+                            .expect("admitted project");
+                        facts.recovered = slot.recovery.is_some();
+                        if let Some(recovery) = &slot.recovery {
+                            format!(
+                                "{}\n{}\nGyroflow project created: {}",
+                                facts.warning(&slot.files.job.source).unwrap(),
+                                recovery.description,
+                                project.destination.display()
+                            )
+                        } else {
+                            format!(
+                                "Gyroflow project created: {}",
+                                project.destination.display()
+                            )
+                        }
                     } else {
-                        "MOV and JSON published; temporary files cleaned".into()
+                        let (movie, json) = slot.files.job.movie_paths();
+                        format!(
+                            "MOV and JSON published: {} and {}; temporary files cleaned",
+                            movie.display(),
+                            json.display()
+                        )
                     };
                     result.record(slot.files.job.row, Outcome::Succeeded, reason);
                 }
                 Err(error) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let mut slot = finalizer.take().unwrap();
                     let teardown = slot.stop().and_then(|()| slot.files.cleanup());
                     result.snapshot.activity.remuxing = slot
                         .process
                         .as_ref()
                         .is_some_and(ExportProcess::stage_active);
-                    let mut reason = format!("{error:#}");
+                    let mut reason = if let Some(r) = &slot.recovery {
+                        format!(
+                            "{}\nAutomatic projection recovery failed: {error:#}\n{}",
+                            r.initial,
+                            gyroflow_project::sync_handoff(&slot.files)
+                        )
+                    } else {
+                        slot.files.retained_notice(format!("{error:#}"))
+                    };
+                    result.report_project_failure(slot.files.job.row, &error);
                     if let Err(e) = teardown {
+                        result.report_teardown_failure(slot.files.job.row);
                         reason.push_str(&format!("; cleanup failed: {e:#}"));
                         result.problem = Some(reason.clone());
                     }
@@ -1871,8 +2576,10 @@ fn run_schedule(
                         .as_ref()
                         .is_some_and(ExportProcess::stage_active);
                     result.update_encoder(&slot);
-                    let mut reason = format!("{error:#}");
+                    let mut reason = slot.files.retained_notice(format!("{error:#}"));
+                    result.report_project_failure(slot.files.job.row, &error);
                     if let Err(e) = teardown {
+                        result.report_teardown_failure(slot.files.job.row);
                         reason.push_str(&format!("; cleanup failed: {e:#}"));
                         result.problem = Some(reason.clone());
                     }
@@ -1901,10 +2608,12 @@ fn run_schedule(
             match FinalizerSlot::start(slot.files, &config) {
                 Ok(slot) => finalizer = Some(slot),
                 Err(error) => {
-                    if !project_job || batch_blocker(&error) {
+                    let outcome = creation_outcome(&error, &config, project_job);
+                    if (!project_job && outcome != Outcome::Skipped) || batch_blocker(&error) {
                         result.problem = Some(format!("{error:#}"));
                     }
-                    result.record(row, Outcome::Failed, format!("{error:#}"));
+                    result.report_project_failure(row, &error);
+                    result.record(row, outcome, format!("{error:#}"));
                 }
             }
         }
@@ -1914,6 +2623,7 @@ fn run_schedule(
         {
             if let Some(job) = jobs.pop_front() {
                 let row = job.row;
+                let project_job = job.project().is_some();
                 result.snapshot.rows[row].started = true;
                 if job.project().is_some() {
                     gyroflow_project::event(
@@ -1931,7 +2641,12 @@ fn run_schedule(
                         if batch_blocker(&error) {
                             result.problem = Some(format!("{error:#}"));
                         }
-                        result.record(row, Outcome::Failed, format!("{error:#}"));
+                        result.report_project_failure(row, &error);
+                        result.record(
+                            row,
+                            creation_outcome(&error, &config, project_job),
+                            format!("{error:#}"),
+                        );
                     }
                 }
             }
@@ -1958,6 +2673,7 @@ fn run_schedule(
         let outcome = if cleanup.is_ok() {
             Outcome::Canceled
         } else {
+            result.report_teardown_failure(slot.files.job.row);
             Outcome::Failed
         };
         let reason = cleanup.err().map(|e| format!("{e:#}")).unwrap_or_else(|| {
@@ -1968,7 +2684,11 @@ fn run_schedule(
             }
             .into()
         });
-        result.record(slot.files.job.row, outcome, reason);
+        result.record(
+            slot.files.job.row,
+            outcome,
+            slot.files.retained_notice(reason),
+        );
     }
     if let Some(mut slot) = finalizer {
         let cleanup = slot.stop().and_then(|()| slot.files.cleanup());
@@ -1979,6 +2699,7 @@ fn run_schedule(
         let outcome = if cleanup.is_ok() {
             Outcome::Canceled
         } else {
+            result.report_teardown_failure(slot.files.job.row);
             Outcome::Failed
         };
         let reason = cleanup.err().map(|e| format!("{e:#}")).unwrap_or_else(|| {
@@ -1989,7 +2710,11 @@ fn run_schedule(
             }
             .into()
         });
-        result.record(slot.files.job.row, outcome, reason);
+        result.record(
+            slot.files.job.row,
+            outcome,
+            slot.files.retained_notice(reason),
+        );
     }
     for job in jobs {
         result.record(

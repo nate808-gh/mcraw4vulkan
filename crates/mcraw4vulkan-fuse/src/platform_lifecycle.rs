@@ -28,14 +28,6 @@ pub enum PlatformMountKind {
 }
 
 impl PlatformMountKind {
-    pub fn adapter_module(self) -> &'static str {
-        match self {
-            Self::LinuxFuse3 => "linux_fuse3",
-            Self::MacosMacFuse => "macos_macfuse",
-            Self::WindowsProjFs => "windows_projfs",
-        }
-    }
-
     pub fn display_name(self) -> &'static str {
         match self {
             Self::LinuxFuse3 => "Linux FUSE3",
@@ -173,21 +165,6 @@ impl PlatformMountRequest {
             worker_threads: 1,
             owner_label: None,
         }
-    }
-
-    pub fn with_config(mut self, config: VirtualFileSystemConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    pub fn with_worker_threads(mut self, worker_threads: usize) -> Self {
-        self.worker_threads = worker_threads;
-        self
-    }
-
-    pub fn with_owner_label(mut self, owner_label: impl Into<String>) -> Self {
-        self.owner_label = Some(owner_label.into());
-        self
     }
 }
 

@@ -284,19 +284,3 @@ impl Error for StartProjectionError {
         }
     }
 }
-
-pub fn start_empty_projection(root: impl AsRef<Path>) -> Result<Projection, StartProjectionError> {
-    start_projection(root, EmptyProjectionProvider)
-}
-
-struct EmptyProjectionProvider;
-
-impl ProjectionProvider for EmptyProjectionProvider {
-    fn list_directory(&self, _relative_path: &Path) -> ProviderResult<Vec<DirectoryEntry>> {
-        Ok(Vec::new())
-    }
-
-    fn placeholder_info(&self, _relative_path: &Path) -> ProviderResult<PlaceholderInfo> {
-        Err(ProviderError::NotFound)
-    }
-}

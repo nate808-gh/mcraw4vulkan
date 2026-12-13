@@ -22,6 +22,7 @@ use mcraw4vulkan_projfs_ffi::{
     DirectoryEntry, PlaceholderInfo, ProjectionInstanceId, ProjectionProvider, ProviderError,
     ProviderResult,
 };
+use mcraw4vulkan_vignette::CustomVignetteProfile;
 
 use crate::platform_lifecycle::{
     PlatformMountCapabilities, PlatformMountError, PlatformMountHandle, PlatformMountKind,
@@ -51,6 +52,7 @@ pub struct MountRequest {
     pub mount_name: String,
     pub dng_backend: DngGenerationBackend,
     pub dng_vignette_mode: DngSinkVignetteMode,
+    pub custom_vignette_profile: Option<CustomVignetteProfile>,
     pub dng_generation_execution_policy: DngGenerationExecutionPolicy,
     pub max_cached_dng_frames: usize,
     pub prefetch_forward_frames: usize,
@@ -67,6 +69,7 @@ impl MountRequest {
             mount_name,
             dng_backend: default_config.dng_backend,
             dng_vignette_mode: default_config.dng_vignette_mode,
+            custom_vignette_profile: default_config.custom_vignette_profile,
             dng_generation_execution_policy: default_config.dng_generation_execution_policy,
             max_cached_dng_frames: default_config.max_cached_dng_frames,
             prefetch_forward_frames: default_config.prefetch_forward_frames,
@@ -83,6 +86,7 @@ impl MountRequest {
             mount_name: request.mount_name,
             dng_backend: config.dng_backend,
             dng_vignette_mode: config.dng_vignette_mode,
+            custom_vignette_profile: config.custom_vignette_profile,
             dng_generation_execution_policy: config.dng_generation_execution_policy,
             max_cached_dng_frames: config.max_cached_dng_frames,
             prefetch_forward_frames: config.prefetch_forward_frames,
@@ -105,6 +109,7 @@ impl MountRequest {
         VirtualFileSystemConfig {
             dng_backend: self.dng_backend,
             dng_vignette_mode: self.dng_vignette_mode,
+            custom_vignette_profile: self.custom_vignette_profile.clone(),
             dng_generation_execution_policy: self.dng_generation_execution_policy,
             max_cached_dng_frames: self.max_cached_dng_frames,
             prefetch_forward_frames: self.prefetch_forward_frames,
@@ -118,6 +123,7 @@ impl From<PlatformMountRequest> for MountRequest {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
 pub struct MountManager;
 
 impl MountManager {
@@ -176,7 +182,7 @@ fn build_shared_root_virtual_file_system(
 
     for input_path in input_paths {
         let clip_fs = Arc::new(
-            VirtualFileSystem::open_clip(input_path, virtual_config).with_context(|| {
+            VirtualFileSystem::open_clip(input_path, virtual_config.clone()).with_context(|| {
                 format!(
                     "failed to create Windows ProjFS filesystem for {}",
                     input_path.display()

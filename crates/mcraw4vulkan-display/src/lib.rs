@@ -122,12 +122,6 @@ impl DisplayPresentPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DisplayWindowMode {
-    Windowed,
-    FullscreenBorderless,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayWindowPolicy {
     pub default_window_width: u32,
     pub default_window_height: u32,
@@ -207,15 +201,6 @@ impl DisplayTransferStrategy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DisplaySurfaceSelection {
-    pub format: wgpu::TextureFormat,
-    pub requested_present_mode: DisplayPresentMode,
-    pub present_mode: wgpu::PresentMode,
-    pub alpha_mode: wgpu::CompositeAlphaMode,
-    pub configuration: wgpu::SurfaceConfiguration,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DisplayPresentEncodeStats {
     pub params_upload: Duration,
@@ -271,7 +256,6 @@ pub struct DisplayFpsOverlay {
 }
 
 pub const DISPLAY_FPS_OVERLAY_MAX_X100: u32 = 999_999;
-pub const DISPLAY_FPS_OVERLAY_REQUIRED_GLYPHS: &str = "0123456789. fpsx";
 
 impl DisplayFpsOverlay {
     pub fn from_fps(fps: f64) -> Option<Self> {
@@ -314,14 +298,6 @@ impl DisplayFpsOverlay {
     }
 }
 
-pub fn fps_overlay_text_from_fps(fps: f64) -> Option<String> {
-    DisplayFpsOverlay::from_fps(fps).map(DisplayFpsOverlay::text)
-}
-
-pub fn fps_overlay_supports_glyph(glyph: char) -> bool {
-    matches!(glyph, '0'..='9' | '.' | ' ' | 'f' | 'p' | 's' | 'x')
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct DisplayFpsMeter {
     sample_start: Instant,
@@ -344,10 +320,6 @@ impl DisplayFpsMeter {
             measured_fps: None,
             min_sample_duration: min_sample_duration.max(Duration::from_nanos(1)),
         }
-    }
-
-    pub fn current_fps(self) -> Option<f64> {
-        self.measured_fps
     }
 
     pub fn fps_for_overlay(self, initial_estimate_fps: f64) -> Option<f64> {
@@ -683,45 +655,6 @@ pub fn choose_present_mode(
             }
         }
     }
-}
-
-pub fn build_surface_selection(
-    capabilities: &wgpu::SurfaceCapabilities,
-    width: u32,
-    height: u32,
-    requested_present_mode: DisplayPresentMode,
-) -> Result<DisplaySurfaceSelection, DisplayError> {
-    if width == 0 || height == 0 {
-        return Err(DisplayError::InvalidSurfaceSize { width, height });
-    }
-    let format =
-        choose_surface_format(&capabilities.formats).ok_or(DisplayError::NoSurfaceFormats)?;
-    if capabilities.present_modes.is_empty() {
-        return Err(DisplayError::NoPresentModes);
-    }
-    let present_mode = choose_present_mode(&capabilities.present_modes, requested_present_mode);
-    let alpha_mode = capabilities
-        .alpha_modes
-        .first()
-        .copied()
-        .unwrap_or(wgpu::CompositeAlphaMode::Auto);
-    let configuration = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        width,
-        height,
-        present_mode,
-        desired_maximum_frame_latency: 2,
-        alpha_mode,
-        view_formats: vec![],
-    };
-    Ok(DisplaySurfaceSelection {
-        format,
-        requested_present_mode,
-        present_mode,
-        alpha_mode,
-        configuration,
-    })
 }
 
 pub fn is_srgb_format(format: wgpu::TextureFormat) -> bool {

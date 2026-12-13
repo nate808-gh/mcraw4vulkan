@@ -13,6 +13,7 @@ mod lens_shading_map;
 mod parser;
 mod payload;
 pub mod payload_reader;
+mod registration;
 mod strict_color;
 mod timing;
 
@@ -26,11 +27,16 @@ pub use error::McrawContainerError;
 pub use frame_metadata::{CompressionType, FrameMetadata, UnsupportedFramePayloadLayout};
 pub use index::ClipIndex;
 pub use lens_shading_map::{LensShadingMap, LensShadingMapValidationError};
-pub use parser::{ParsedAudioChunk, ParsedAudioIndex, ParsedClip, ParsedFrame, parse_clip};
+pub use mcraw4vulkan_core::SensorRegistration;
+pub use parser::{
+    MidpointFrame, MotionSample, MotionStreams, OisShifts, ParsedAudioChunk, ParsedAudioIndex,
+    ParsedClip, ParsedFrame, parse_clip,
+};
 pub use payload::PayloadSpan;
+pub use registration::{CaptureWindow, SensorReference};
 pub use strict_color::{
     ColorMetadataOverrides, ColorSlotOverrides, RawCamera2ColorProfile, RawCamera2ColorSourceError,
     RawCamera2FrameColor, RawCamera2Matrix, RawCamera2MatrixKind, RawColorCalibrationSlot,
     RawColorCalibrationSlotIndex, RawIlluminantToken, StrictColorProfileProvenance,
 };
-pub use timing::{AudioChunkTimingInfo, AudioSyncInfo, VideoFrameRateInfo};
+pub use timing::{AudioSyncInfo, VideoFrameRateInfo};

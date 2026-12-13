@@ -29,10 +29,6 @@ pub enum LineStatus {
 }
 
 impl PreflightViewModel {
-    pub fn from_report(report: &PreflightReport) -> Self {
-        Self::from_report_with_gui_gpu(report, None)
-    }
-
     // Blocking policy belongs to the preflight report; this adapter only maps
     // its facts into presentation and may replace the displayed GPU description.
     pub fn from_report_with_gui_gpu(report: &PreflightReport, gui_gpu_model: Option<&str>) -> Self {

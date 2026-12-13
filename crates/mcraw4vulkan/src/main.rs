@@ -1,8 +1,14 @@
 use tracing::info;
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+    use tracing_subscriber::{filter::Targets, prelude::*};
+    let targets = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|filter| filter.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO));
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(targets)
         .init();
     info!("starting mcraw4vulkan");
 

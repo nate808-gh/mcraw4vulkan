@@ -24,21 +24,6 @@ pub fn export_settings(profile: OptimizerProfile) -> mcraw4vulkan::cli::Settings
     }
 }
 
-pub fn example_for_selected_file(
-    selected: Option<&Path>,
-    mode: DecodeMode,
-    profile: OptimizerProfile,
-    vignette: bool,
-) -> PipeExamplePanel {
-    let options = export_options(mode, profile, vignette);
-    mcraw4vulkan::pipe_example::example_for_selected_file(
-        selected,
-        options.backend,
-        options.settings,
-        vignette,
-    )
-}
-
 // The existing example-facts preparation owns its bounded header scan off the UI thread.
 pub struct PendingPipeExample {
     pub source: std::path::PathBuf,
@@ -52,6 +37,7 @@ impl PendingPipeExample {
         mode: DecodeMode,
         profile: OptimizerProfile,
         vignette: bool,
+        custom_map: Option<std::path::PathBuf>,
     ) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -59,23 +45,10 @@ impl PendingPipeExample {
         let path = source.clone();
         let options = export_options(mode, profile, vignette);
         std::thread::spawn(move || {
-            let panel = match mcraw4vulkan::pipe_example_facts_for_input_with_cancel(&path, || {
+            let facts = mcraw4vulkan::pipe_example_facts_for_input_with_cancel(&path, || {
                 token.load(std::sync::atomic::Ordering::Relaxed)
-            }) {
-                Ok(facts) => {
-                    PipeExamplePanel::Example(mcraw4vulkan::pipe_example::build_pipe_example(
-                        &path,
-                        facts,
-                        options.backend,
-                        options.settings,
-                        vignette,
-                        current_command_target(),
-                    ))
-                }
-                Err(error) => {
-                    PipeExamplePanel::Error(format!("Could not read PIPE example facts: {error}"))
-                }
-            };
+            });
+            let panel = example_panel(&path, options, custom_map.as_deref(), facts);
             let _ = sender.send(panel);
         });
         Self {
@@ -99,5 +72,27 @@ impl Drop for PendingPipeExample {
     fn drop(&mut self) {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn example_panel(
+    input: &Path,
+    options: mcraw4vulkan::movie_export::ExportOptions,
+    custom_map: Option<&Path>,
+    facts: Result<mcraw4vulkan::PipeExampleFacts, impl std::fmt::Display>,
+) -> PipeExamplePanel {
+    match facts {
+        Ok(facts) => PipeExamplePanel::Example(build_pipe_example_with_profile(
+            input,
+            facts,
+            options.backend,
+            options.settings,
+            options.vignette,
+            current_command_target(),
+            custom_map,
+        )),
+        Err(error) => {
+            PipeExamplePanel::Error(format!("Could not read PIPE example facts: {error}"))
+        }
     }
 }

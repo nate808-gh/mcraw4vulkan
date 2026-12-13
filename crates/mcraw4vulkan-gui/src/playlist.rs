@@ -44,6 +44,8 @@ pub enum LiveMountState {
 pub struct PlaylistEntry {
     pub id: u64,
     pub source_path: PathBuf,
+    pub thumbnail_path: Option<PathBuf>,
+    pub(crate) other_fields: serde_json::Map<String, serde_json::Value>,
     pub display_name: String,
     pub clip_identity: String,
     pub folder_name: String,
@@ -61,29 +63,38 @@ pub struct PlaylistAddSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Playlist {
+    pub custom_vignette_enabled: bool,
+    pub custom_vignette_map: Option<PathBuf>,
+    pub gyroflow_lens_profile_path: Option<PathBuf>,
+    pub pipe_output_folder_location: Option<PathBuf>,
+    pub(crate) other_settings: serde_json::Map<String, serde_json::Value>,
     entries: Vec<PlaylistEntry>,
     selected: Option<usize>,
     next_id: u64,
 }
 
 impl Playlist {
-    pub fn new() -> Self {
-        Self::default()
+    pub(crate) fn custom_vignette_path(&self, correction: bool) -> Result<Option<&Path>, String> {
+        if !correction || !self.custom_vignette_enabled {
+            return Ok(None);
+        }
+        self.custom_vignette_map
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Some)
+            .ok_or_else(|| "Choose a custom vignette file before using vignette correction.".into())
     }
 
-    pub fn from_entries(entries: Vec<PlaylistEntry>) -> Self {
-        let next_id = entries
-            .iter()
-            .map(|entry| entry.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(1);
-        Self {
-            entries,
-            selected: None,
-            next_id,
-        }
+    pub(crate) fn admit_custom_vignette(
+        &self,
+        correction: bool,
+    ) -> Result<Option<mcraw4vulkan::CustomVignetteProfile>, String> {
+        let path = self.custom_vignette_path(correction)?;
+        mcraw4vulkan::CustomVignetteProfile::admit(correction, path).map_err(|e| e.to_string())
+    }
+
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -98,6 +109,10 @@ impl Playlist {
         &self.entries
     }
 
+    pub fn entries_mut(&mut self) -> &mut [PlaylistEntry] {
+        &mut self.entries
+    }
+
     pub fn selected_index(&self) -> Option<usize> {
         self.selected
     }
@@ -109,11 +124,6 @@ impl Playlist {
     pub fn selected_path(&self) -> Option<&Path> {
         self.selected_entry()
             .map(|entry| entry.source_path.as_path())
-    }
-
-    pub fn selected_entry_mut(&mut self) -> Option<&mut PlaylistEntry> {
-        let selected = self.selected?;
-        self.entries.get_mut(selected)
     }
 
     pub fn entry_mut_by_id(&mut self, id: u64) -> Option<&mut PlaylistEntry> {
@@ -168,10 +178,6 @@ impl Playlist {
         true
     }
 
-    pub fn clear_selection(&mut self) {
-        self.selected = None;
-    }
-
     pub fn clear_entries(&mut self) -> usize {
         let removed = self.entries.len();
         self.entries.clear();
@@ -189,14 +195,6 @@ impl Playlist {
         let removed = self.entries.remove(selected);
         self.selected = None;
         Some(removed)
-    }
-
-    pub fn set_selected_desired_mount_state(&mut self, state: DesiredMountState) -> bool {
-        let Some(entry) = self.selected_entry_mut() else {
-            return false;
-        };
-        entry.desired_mount_state = state;
-        true
     }
 
     pub fn set_all_desired_mount_state(&mut self, state: DesiredMountState) -> bool {
@@ -223,10 +221,6 @@ impl Playlist {
         }
     }
 
-    pub fn selected_id(&self) -> Option<u64> {
-        self.selected_entry().map(|entry| entry.id)
-    }
-
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id.max(1);
         self.next_id = id.saturating_add(1);
@@ -237,6 +231,11 @@ impl Playlist {
 impl Default for Playlist {
     fn default() -> Self {
         Self {
+            custom_vignette_enabled: false,
+            custom_vignette_map: None,
+            gyroflow_lens_profile_path: None,
+            pipe_output_folder_location: None,
+            other_settings: Default::default(),
             entries: Vec::new(),
             selected: None,
             next_id: 1,
@@ -251,6 +250,8 @@ impl PlaylistEntry {
         Self {
             id,
             source_path: source_path.clone(),
+            thumbnail_path: None,
+            other_fields: Default::default(),
             display_name: display_name.clone(),
             clip_identity: source_path.to_string_lossy().to_string(),
             folder_name: display_name,

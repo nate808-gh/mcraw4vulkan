@@ -1,14 +1,15 @@
+use super::unix_paths::{absolute_path, candidate_paths};
+use crate::{PreflightRequirementStatus, SystemRamSnapshot, VulkanSummary};
+use std::env;
+use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::fs;
-#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-use crate::platform::{
-    PlatformKind, absolute_path, availability_detail, path_value, platform_summary,
-};
+use crate::platform::{PlatformKind, availability_detail, path_value, platform_summary};
 #[cfg(target_os = "linux")]
-use crate::{HardwareSummary, MountBackendKind, PlatformSummary, PreflightRequirementStatus};
+use crate::{HardwareSummary, MountBackendKind, PlatformSummary};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn collect() -> (PlatformSummary, HardwareSummary) {
@@ -117,8 +118,7 @@ fn linux_fuse3_status(
         .iter()
         .map(PathBuf::as_path)
         .collect::<Vec<_>>();
-    let fusermount3 =
-        super::find_executable_in_path_list("fusermount3", path_value, &common_path_refs);
+    let fusermount3 = find_executable_in_path_list("fusermount3", path_value, &common_path_refs);
     let available = dev_fuse_exists && proc_lists_fuse && fusermount3.is_some();
 
     availability_detail(
@@ -140,4 +140,127 @@ fn parse_os_release_value(value: &str) -> Option<String> {
     };
     let value = value.to_string();
     (!value.trim().is_empty()).then_some(value)
+}
+
+fn find_executable_in_path_list(
+    program: &str,
+    path_value: Option<&str>,
+    extra_paths: &[&Path],
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path_value) = path_value {
+        candidates.extend(env::split_paths(path_value).map(|dir| dir.join(program)));
+    }
+    candidates.extend(extra_paths.iter().map(|path| path.to_path_buf()));
+
+    candidates
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    executable_metadata(&metadata)
+}
+
+#[cfg(unix)]
+fn executable_metadata(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+pub(crate) fn parse_linux_meminfo(input: &str) -> SystemRamSnapshot {
+    let mut installed_bytes = None;
+    let mut available_bytes = None;
+    let mut free_bytes = None;
+
+    for line in input.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "MemTotal" => installed_bytes = parse_meminfo_value_bytes(value),
+            "MemAvailable" => available_bytes = parse_meminfo_value_bytes(value),
+            "MemFree" => free_bytes = parse_meminfo_value_bytes(value),
+            _ => {}
+        }
+    }
+
+    SystemRamSnapshot {
+        installed_bytes,
+        available_bytes: available_bytes.or(free_bytes),
+    }
+}
+
+fn parse_meminfo_value_bytes(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let amount = parts.next()?.parse::<u64>().ok()?;
+    match parts.next().unwrap_or("kB") {
+        "kB" | "KB" | "kb" | "KiB" => amount.checked_mul(1024),
+        "B" | "bytes" => Some(amount),
+        _ => None,
+    }
+}
+
+pub(crate) fn probe_linux_vulkan(
+    vulkan_sdk: Option<&OsStr>,
+    ld_library_path: Option<&OsStr>,
+) -> VulkanSummary {
+    let sdk_paths = vulkan_sdk
+        .map(|value| PathBuf::from(value.to_os_string()))
+        .into_iter()
+        .flat_map(|root| {
+            [
+                root.join("lib/libvulkan.so.1"),
+                root.join("lib64/libvulkan.so.1"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let candidates = candidate_paths(
+        &[
+            absolute_path(&["usr", "lib", "libvulkan.so.1"]),
+            absolute_path(&["usr", "lib64", "libvulkan.so.1"]),
+            absolute_path(&["usr", "lib", "x86_64-linux-gnu", "libvulkan.so.1"]),
+            absolute_path(&["usr", "local", "lib", "libvulkan.so.1"]),
+        ],
+        ld_library_path,
+        &["libvulkan.so.1"],
+    );
+    let available = candidates.iter().any(|path| path.exists())
+        || sdk_paths.iter().any(|path| path.exists())
+        || ldconfig_lists_library("libvulkan.so.1");
+
+    if available {
+        VulkanSummary {
+            status: PreflightRequirementStatus::Available,
+            adapter_name: None,
+            detail: "Vulkan loader library is discoverable without creating a window".to_string(),
+        }
+    } else {
+        VulkanSummary {
+            status: PreflightRequirementStatus::Missing,
+            adapter_name: None,
+            detail: "libvulkan.so.1 was not found".to_string(),
+        }
+    }
+}
+
+fn ldconfig_lists_library(library_name: &str) -> bool {
+    std::process::Command::new("ldconfig")
+        .arg("-p")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.contains(library_name))
+        })
+        .unwrap_or(false)
 }

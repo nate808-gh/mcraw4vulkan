@@ -1,8 +1,14 @@
+#[cfg(target_os = "linux")]
+use crate::platform::linux::probe_linux_vulkan;
+#[cfg(target_os = "macos")]
+use crate::platform::macos::{package_root_from_exe_path, probe_macos_package_vulkan};
+#[cfg(target_os = "macos")]
+use crate::platform::unix_paths::{absolute_path, candidate_paths};
+#[cfg(target_os = "windows")]
+use crate::platform::windows::probe_windows_vulkan;
 use std::env;
-use std::ffi::OsStr;
-#[cfg(any(target_os = "macos", test))]
-use std::path::Path;
-use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::{ffi::OsStr, path::PathBuf};
 
 use crate::{PreflightRequirementStatus, VulkanSummary};
 
@@ -60,48 +66,6 @@ fn probe_platform_vulkan() -> VulkanSummary {
         status: PreflightRequirementStatus::Missing,
         adapter_name: None,
         detail: "No headless Vulkan library check is implemented for this platform".to_string(),
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn probe_macos_package_vulkan(
-    package_root: &Path,
-    vk_icd_filenames: Option<&OsStr>,
-) -> VulkanSummary {
-    let required = macos_package_vulkan_paths(package_root);
-    let missing = missing_paths(&required);
-    let expected_icd = package_root.join("vulkan/icd.d/MoltenVK_icd.json");
-    let icd_env_ok =
-        vk_icd_filenames.is_some_and(|value| env_path_list_contains_existing(value, &expected_icd));
-
-    if missing.is_empty() && icd_env_ok {
-        VulkanSummary {
-            status: PreflightRequirementStatus::Available,
-            adapter_name: None,
-            detail: format!(
-                "Package-local Vulkan/MoltenVK files are present under {}",
-                package_root.display()
-            ),
-        }
-    } else {
-        let mut details = Vec::new();
-        if !missing.is_empty() {
-            details.push(format!(
-                "missing package-local files: {}",
-                missing.join(", ")
-            ));
-        }
-        if !icd_env_ok {
-            details.push(format!(
-                "VK_ICD_FILENAMES does not point to {}",
-                expected_icd.display()
-            ));
-        }
-        VulkanSummary {
-            status: PreflightRequirementStatus::Missing,
-            adapter_name: None,
-            detail: details.join("; "),
-        }
     }
 }
 
@@ -167,165 +131,7 @@ fn probe_macos_developer_vulkan(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn probe_linux_vulkan(
-    vulkan_sdk: Option<&OsStr>,
-    ld_library_path: Option<&OsStr>,
-) -> VulkanSummary {
-    let sdk_paths = vulkan_sdk
-        .map(|value| PathBuf::from(value.to_os_string()))
-        .into_iter()
-        .flat_map(|root| {
-            [
-                root.join("lib/libvulkan.so.1"),
-                root.join("lib64/libvulkan.so.1"),
-            ]
-        })
-        .collect::<Vec<_>>();
-    let candidates = candidate_paths(
-        &[
-            absolute_path(&["usr", "lib", "libvulkan.so.1"]),
-            absolute_path(&["usr", "lib64", "libvulkan.so.1"]),
-            absolute_path(&["usr", "lib", "x86_64-linux-gnu", "libvulkan.so.1"]),
-            absolute_path(&["usr", "local", "lib", "libvulkan.so.1"]),
-        ],
-        ld_library_path,
-        &["libvulkan.so.1"],
-    );
-    let available = candidates.iter().any(|path| path.exists())
-        || sdk_paths.iter().any(|path| path.exists())
-        || ldconfig_lists_library("libvulkan.so.1");
-
-    if available {
-        VulkanSummary {
-            status: PreflightRequirementStatus::Available,
-            adapter_name: None,
-            detail: "Vulkan loader library is discoverable without creating a window".to_string(),
-        }
-    } else {
-        VulkanSummary {
-            status: PreflightRequirementStatus::Missing,
-            adapter_name: None,
-            detail: "libvulkan.so.1 was not found".to_string(),
-        }
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn probe_windows_vulkan(system_root: Option<&OsStr>) -> VulkanSummary {
-    let vulkan_dll = system_root
-        .map(|value| PathBuf::from(value.to_os_string()))
-        .unwrap_or_else(default_windows_system_root)
-        .join("System32")
-        .join("vulkan-1.dll");
-
-    if vulkan_dll.exists() {
-        VulkanSummary {
-            status: PreflightRequirementStatus::Available,
-            adapter_name: None,
-            detail: format!("{} is present", vulkan_dll.display()),
-        }
-    } else {
-        VulkanSummary {
-            status: PreflightRequirementStatus::Missing,
-            adapter_name: None,
-            detail: format!("{} was not found", vulkan_dll.display()),
-        }
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn default_windows_system_root() -> PathBuf {
-    PathBuf::from(["C:", "Windows"].join("\\"))
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn package_root_from_exe_path(exe: &Path) -> Option<PathBuf> {
-    let bin_dir = exe.parent()?;
-    if bin_dir.file_name()? != "bin" {
-        return None;
-    }
-    let root = bin_dir.parent()?;
-    (root.join("lib").is_dir() || root.join("vulkan").is_dir()).then(|| root.to_path_buf())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_package_vulkan_paths(package_root: &Path) -> [PathBuf; 4] {
-    [
-        package_root.join("lib/libvulkan.1.dylib"),
-        package_root.join("lib/libvulkan.dylib"),
-        package_root.join("lib/libMoltenVK.dylib"),
-        package_root.join("vulkan/icd.d/MoltenVK_icd.json"),
-    ]
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn ldconfig_lists_library(library_name: &str) -> bool {
-    std::process::Command::new("ldconfig")
-        .arg("-p")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.contains(library_name))
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn candidate_paths(
-    absolute_paths: &[PathBuf],
-    library_path_env: Option<&OsStr>,
-    library_names: &[&str],
-) -> Vec<PathBuf> {
-    let mut candidates = absolute_paths.to_vec();
-    if let Some(value) = library_path_env {
-        candidates.extend(
-            env::split_paths(value)
-                .flat_map(|dir| library_names.iter().map(move |name| dir.join(name))),
-        );
-    }
-    candidates
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn absolute_path(parts: &[&str]) -> PathBuf {
-    let mut path = PathBuf::from(std::path::MAIN_SEPARATOR.to_string());
-    for part in parts {
-        path.push(part);
-    }
-    path
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn env_path_list_contains_existing(value: &OsStr, expected: &Path) -> bool {
-    env::split_paths(value).any(|path| {
-        if path == expected {
-            return path.exists();
-        }
-
-        let Ok(path_canonical) = path.canonicalize() else {
-            return false;
-        };
-        let Ok(expected_canonical) = expected.canonicalize() else {
-            return false;
-        };
-        path_canonical == expected_canonical
-    })
-}
-
 #[cfg(target_os = "macos")]
 fn env_path_list_has_existing(value: &OsStr) -> bool {
     env::split_paths(value).any(|path| path.exists())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn missing_paths(paths: &[PathBuf]) -> Vec<String> {
-    paths
-        .iter()
-        .filter(|path| !path.exists())
-        .map(|path| path.display().to_string())
-        .collect()
 }

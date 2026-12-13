@@ -822,13 +822,6 @@ impl PayloadFrameData {
             Self::ChunkSlice { chunk, range } => chunk[range].to_vec(),
         }
     }
-
-    pub fn backing_kind(&self) -> &'static str {
-        match self {
-            Self::Owned(_) => "owned",
-            Self::ChunkSlice { .. } => "chunk-slice",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -931,15 +924,6 @@ impl PayloadFeederStats {
             1.0
         } else {
             self.chunk_total_bytes as f64 / self.chunk_payload_bytes as f64
-        }
-    }
-
-    pub fn frame_data_backing(&self) -> &'static str {
-        match (self.owned_frames > 0, self.chunk_slice_frames > 0) {
-            (false, false) => "none",
-            (true, false) => "owned",
-            (false, true) => "chunk-slice",
-            (true, true) => "mixed",
         }
     }
 
@@ -1383,11 +1367,7 @@ impl PayloadFeeder {
             .recv()
             .map_err(|_| PayloadFeederError::ChannelDisconnected)?;
         if let Some(queued_count) = &self.queued_count {
-            queued_count
-                .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |value| {
-                    Some(value.saturating_sub(1))
-                })
-                .ok();
+            decrement_queued_count(queued_count);
         }
         Ok(message)
     }
@@ -1403,11 +1383,7 @@ impl PayloadFeeder {
             Err(TryRecvError::Disconnected) => return Err(PayloadFeederError::ChannelDisconnected),
         };
         if let Some(queued_count) = &self.queued_count {
-            queued_count
-                .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |value| {
-                    Some(value.saturating_sub(1))
-                })
-                .ok();
+            decrement_queued_count(queued_count);
         }
         Ok(Some(message))
     }
@@ -1957,6 +1933,21 @@ fn read_payload_chunk_from_file(
     Ok(chunk_buffer)
 }
 
+fn decrement_queued_count(count: &AtomicUsize) {
+    let mut queued = count.load(AtomicOrdering::Acquire);
+    loop {
+        match count.compare_exchange_weak(
+            queued,
+            queued.saturating_sub(1),
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(observed) => queued = observed,
+        }
+    }
+}
+
 fn send_message(
     sender: &mpsc::SyncSender<PayloadFeederMessage>,
     message: PayloadFeederMessage,
@@ -1982,11 +1973,7 @@ fn send_message(
     match sender.send(message) {
         Ok(()) => true,
         Err(_) => {
-            queued_count
-                .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |value| {
-                    Some(value.saturating_sub(1))
-                })
-                .ok();
+            decrement_queued_count(queued_count);
             false
         }
     }

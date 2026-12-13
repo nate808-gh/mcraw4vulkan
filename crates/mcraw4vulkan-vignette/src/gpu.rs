@@ -4,115 +4,12 @@ use mcraw4vulkan_core::{BayerPattern, FrameDimensions};
 
 use crate::{
     BAYER_CFA_PLANE_COUNT, CompactSpatialMapFingerprint, FixedPointVignetteInputFacts,
-    GainConversionFingerprint, LensShadingMap, MOTIONCAM_PIXEL_GAIN_LINEAR_STRENGTH,
-    PreparedFixedLensShadingMap, PreparedFullResolutionFixedGainMap, PreparedLensShadingMap,
+    MOTIONCAM_PIXEL_GAIN_LINEAR_STRENGTH, PreparedFixedLensShadingMap,
     VIGNETTE_CORRECT_PACKED_U16_WGSL, VIGNETTE_CORRECT_WORKGROUP_SIZE, VIGNETTE_GAIN_SCALE,
     VIGNETTE_PACKED_U16_BYTES_PER_WORD, VIGNETTE_PACKED_U16_SAMPLES_PER_WORD,
-    VignetteCorrectionError, VignetteCorrectionMode, VignetteCorrectionOptions,
-    VignetteCorrectionPolicy, gain_map::motioncam_compatible_gain_q16_from_raw_gain_q,
+    VignetteCorrectionError, VignetteCorrectionMode, VignetteCorrectionPolicy,
+    gain_map::motioncam_compatible_gain_q16_from_raw_gain_q,
 };
-
-// A generic binding pairs a borrowed GPU resource with its lens-map dimensions
-// without assuming a concrete native handle type.
-#[derive(Debug)]
-pub struct GpuLensShadingMapBinding<'a, LensShadingResource> {
-    pub resource: &'a LensShadingResource,
-    pub width: u32,
-    pub height: u32,
-    pub plane_count: usize,
-}
-
-impl<'a, LensShadingResource> GpuLensShadingMapBinding<'a, LensShadingResource> {
-    pub fn from_prepared_map_resource(
-        resource: &'a LensShadingResource,
-        map: &PreparedLensShadingMap<'_>,
-    ) -> Self {
-        Self {
-            resource,
-            width: map.typed_map().width(),
-            height: map.typed_map().height(),
-            plane_count: map.plane_count(),
-        }
-    }
-
-    pub fn from_validated_map_resource(
-        resource: &'a LensShadingResource,
-        map: &LensShadingMap,
-    ) -> Self {
-        Self {
-            resource,
-            width: map.width(),
-            height: map.height(),
-            plane_count: map.plane_count(),
-        }
-    }
-}
-
-// Metadata binding for one raster-order Q16.16 gain per visible pixel.
-#[derive(Debug)]
-pub struct GpuFullResolutionGainMapBinding<'a, GainMapResource> {
-    pub resource: &'a GainMapResource,
-    pub width: u32,
-    pub height: u32,
-    pub pixel_count: usize,
-    pub memory_bytes: usize,
-    pub fractional_bits: u32,
-}
-
-impl<'a, GainMapResource> GpuFullResolutionGainMapBinding<'a, GainMapResource> {
-    pub fn from_prepared_full_resolution_gain_map_resource(
-        resource: &'a GainMapResource,
-        gain_map: &PreparedFullResolutionFixedGainMap,
-    ) -> Self {
-        Self {
-            resource,
-            width: gain_map.width(),
-            height: gain_map.height(),
-            pixel_count: gain_map.pixel_count(),
-            memory_bytes: gain_map.memory_bytes(),
-            fractional_bits: gain_map.fixed_gain_fractional_bits(),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct GpuVignetteCorrectionInput<'a, FrameResource, LensShadingResource> {
-    pub input_frame: &'a FrameResource,
-    pub output_frame: &'a mut FrameResource,
-    pub lens_shading_map: GpuLensShadingMapBinding<'a, LensShadingResource>,
-    pub frame_dimensions: FrameDimensions,
-    pub options: VignetteCorrectionOptions,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GpuVignetteCorrectionResult {
-    pub output_black_level: [f32; BAYER_CFA_PLANE_COUNT],
-    pub output_white_level: u16,
-    pub applied: bool,
-}
-
-// Backend-specific frame and map resources remain opaque to this interface.
-// The shared result reports only output levels and whether correction ran.
-pub trait GpuVignetteCorrectionBackend {
-    type FrameResource;
-    type LensShadingResource;
-    type Error;
-
-    fn apply_vignette_correction_gpu(
-        &mut self,
-        input: GpuVignetteCorrectionInput<'_, Self::FrameResource, Self::LensShadingResource>,
-    ) -> Result<GpuVignetteCorrectionResult, Self::Error>;
-}
-
-pub fn gpu_vignette_correction_result_for_mode(
-    options: VignetteCorrectionOptions,
-) -> GpuVignetteCorrectionResult {
-    GpuVignetteCorrectionResult {
-        output_black_level: options.output_black_level(),
-        output_white_level: options.output_white_level,
-        applied: options.mode == VignetteCorrectionMode::Enabled,
-    }
-}
 
 pub struct GpuVignetteCorrector {
     pipeline: wgpu::ComputePipeline,
@@ -120,8 +17,6 @@ pub struct GpuVignetteCorrector {
     output_buffer: Option<GpuSizedBuffer>,
     params_buffers: Vec<GpuSizedBuffer>,
     compact_spatial_map: Option<GpuCompactSpatialMapResource>,
-    gain_conversion: Option<GainConversionFingerprint>,
-    resource_stats: GpuCompactVignetteResourceStats,
 }
 
 #[derive(Clone)]
@@ -130,7 +25,6 @@ pub struct GpuUploadedFullResolutionGainMap {
     frame_dimensions: FrameDimensions,
     pixel_count: usize,
     memory_bytes: usize,
-    fractional_bits: u32,
     source_map_width: usize,
     source_map_height: usize,
     source_plane_count: usize,
@@ -145,23 +39,6 @@ struct GpuCompactSpatialMapResource {
     source_map_width: usize,
     source_map_height: usize,
     source_plane_count: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct GpuCompactVignetteResourceStats {
-    pub spatial_uploads: u64,
-    pub conversion_state_updates: u64,
-    pub spatial_reuses: u64,
-    pub conversion_state_reuses: u64,
-    pub spatial_buffer_creates: u64,
-    pub conversion_buffer_creates: u64,
-    pub conversion_coverage_expansions: u64,
-    pub spatial_allocated_bytes: u64,
-    pub spatial_queue_writes: u64,
-    pub spatial_queue_written_bytes: u64,
-    pub conversion_allocated_bytes: u64,
-    pub conversion_queue_writes: u64,
-    pub conversion_queue_written_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -182,6 +59,7 @@ pub struct GpuVignetteGainMapUploadTimings {
 pub struct GpuVignetteCorrectionParams {
     pub normalization_dimensions: FrameDimensions,
     pub source_origin: [u32; 2],
+    pub source_spacing: [u32; 2],
     pub mode: VignetteCorrectionMode,
     pub frame_dimensions: FrameDimensions,
     pub bayer_pattern_tag: u32,
@@ -303,72 +181,6 @@ impl GpuVignetteCorrector {
             output_buffer: None,
             params_buffers: Vec::new(),
             compact_spatial_map: None,
-            gain_conversion: None,
-            resource_stats: GpuCompactVignetteResourceStats::default(),
-        })
-    }
-
-    pub fn upload_full_resolution_gain_map(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        gain_map: &PreparedFullResolutionFixedGainMap,
-    ) -> Result<GpuUploadedFullResolutionGainMap, VignetteCorrectionError> {
-        Ok(self
-            .upload_full_resolution_gain_map_with_timings(device, queue, gain_map)?
-            .uploaded)
-    }
-
-    pub fn upload_full_resolution_gain_map_with_timings(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        gain_map: &PreparedFullResolutionFixedGainMap,
-    ) -> Result<GpuVignetteGainMapUpload, VignetteCorrectionError> {
-        let total_start = Instant::now();
-        let byte_len = u64::try_from(gain_map.memory_bytes()).map_err(|_| {
-            VignetteCorrectionError::FrameDimensionsOverflow {
-                dimensions: gain_map.frame_dimensions(),
-            }
-        })?;
-
-        let buffer_create_start = Instant::now();
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mcraw4vulkan vignette full-resolution Q16.16 gain map"),
-            size: byte_len,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let buffer_create = buffer_create_start.elapsed();
-
-        let byte_conversion_start = Instant::now();
-        let bytes = u32_slice_to_le_bytes(gain_map.gains_q16());
-        let byte_conversion = byte_conversion_start.elapsed();
-
-        let queue_write_start = Instant::now();
-        queue.write_buffer(&buffer, 0, &bytes);
-        let queue_write = queue_write_start.elapsed();
-
-        let uploaded = GpuUploadedFullResolutionGainMap {
-            buffer,
-            frame_dimensions: gain_map.frame_dimensions(),
-            pixel_count: gain_map.pixel_count(),
-            memory_bytes: gain_map.memory_bytes(),
-            fractional_bits: gain_map.fixed_gain_fractional_bits(),
-            source_map_width: gain_map.source_map_width(),
-            source_map_height: gain_map.source_map_height(),
-            source_plane_count: gain_map.source_plane_count(),
-            compact_interpolated: false,
-        };
-
-        Ok(GpuVignetteGainMapUpload {
-            uploaded,
-            timings: GpuVignetteGainMapUploadTimings {
-                buffer_create,
-                byte_conversion,
-                queue_write,
-                total: total_start.elapsed(),
-            },
         })
     }
 
@@ -405,7 +217,6 @@ impl GpuVignetteCorrector {
             .ok_or(VignetteCorrectionError::MissingLensShadingMap)?;
         validate_compact_direct_conversion_domain(prepared_map, facts)?;
         let spatial_fingerprint = CompactSpatialMapFingerprint::from_fixed_facts(facts)?;
-        let conversion_fingerprint = GainConversionFingerprint::from_fixed_facts(facts)?;
         let mut buffer_create = Duration::ZERO;
         let mut byte_conversion = Duration::ZERO;
         let mut queue_write = Duration::ZERO;
@@ -413,11 +224,8 @@ impl GpuVignetteCorrector {
         if self
             .compact_spatial_map
             .as_ref()
-            .is_some_and(|resource| resource.fingerprint == spatial_fingerprint)
+            .is_none_or(|resource| resource.fingerprint != spatial_fingerprint)
         {
-            self.resource_stats.spatial_reuses =
-                self.resource_stats.spatial_reuses.saturating_add(1);
-        } else {
             let byte_conversion_start = Instant::now();
             let compact_words = compact_gain_words(prepared_map)?;
             let compact_bytes = u32_slice_to_le_bytes(&compact_words);
@@ -429,9 +237,9 @@ impl GpuVignetteCorrector {
             })?;
 
             let existing = self.compact_spatial_map.take();
-            let (buffer, buffer_memory_bytes, created) = match existing {
+            let (buffer, buffer_memory_bytes) = match existing {
                 Some(resource) if resource.memory_bytes >= compact_bytes.len() => {
-                    (resource.buffer, resource.memory_bytes, false)
+                    (resource.buffer, resource.memory_bytes)
                 }
                 _ => {
                     let buffer_create_start = Instant::now();
@@ -442,29 +250,13 @@ impl GpuVignetteCorrector {
                         mapped_at_creation: false,
                     });
                     buffer_create += buffer_create_start.elapsed();
-                    (buffer, compact_bytes.len(), true)
+                    (buffer, compact_bytes.len())
                 }
             };
 
             let queue_write_start = Instant::now();
             queue.write_buffer(&buffer, 0, &compact_bytes);
             queue_write += queue_write_start.elapsed();
-            self.resource_stats.spatial_uploads =
-                self.resource_stats.spatial_uploads.saturating_add(1);
-            self.resource_stats.spatial_queue_writes =
-                self.resource_stats.spatial_queue_writes.saturating_add(1);
-            self.resource_stats.spatial_queue_written_bytes = self
-                .resource_stats
-                .spatial_queue_written_bytes
-                .saturating_add(u64::try_from(compact_bytes.len()).unwrap_or(u64::MAX));
-            if created {
-                self.resource_stats.spatial_buffer_creates =
-                    self.resource_stats.spatial_buffer_creates.saturating_add(1);
-                self.resource_stats.spatial_allocated_bytes = self
-                    .resource_stats
-                    .spatial_allocated_bytes
-                    .saturating_add(u64::try_from(compact_bytes.len()).unwrap_or(u64::MAX));
-            }
             self.compact_spatial_map = Some(GpuCompactSpatialMapResource {
                 fingerprint: spatial_fingerprint,
                 buffer,
@@ -473,19 +265,6 @@ impl GpuVignetteCorrector {
                 source_map_height: prepared_map.height(),
                 source_plane_count: prepared_map.plane_count(),
             });
-        }
-
-        if self.gain_conversion == Some(conversion_fingerprint) {
-            self.resource_stats.conversion_state_reuses = self
-                .resource_stats
-                .conversion_state_reuses
-                .saturating_add(1);
-        } else {
-            self.resource_stats.conversion_state_updates = self
-                .resource_stats
-                .conversion_state_updates
-                .saturating_add(1);
-            self.gain_conversion = Some(conversion_fingerprint);
         }
 
         let spatial = self
@@ -505,7 +284,6 @@ impl GpuVignetteCorrector {
 
                 pixel_count,
                 memory_bytes: spatial.memory_bytes,
-                fractional_bits: crate::VIGNETTE_GAIN_FRACTIONAL_BITS,
                 source_map_width: spatial.source_map_width,
                 source_map_height: spatial.source_map_height,
                 source_plane_count: spatial.source_plane_count,
@@ -517,63 +295,6 @@ impl GpuVignetteCorrector {
                 queue_write,
                 total: total_start.elapsed(),
             },
-        })
-    }
-
-    pub fn compact_resource_stats(&self) -> GpuCompactVignetteResourceStats {
-        self.resource_stats
-    }
-
-    pub fn compact_resource_counts(&self) -> (usize, usize) {
-        (
-            usize::from(self.compact_spatial_map.is_some()),
-            usize::from(self.gain_conversion.is_some()),
-        )
-    }
-
-    pub fn upload_compact_gain_map_from_fixed_facts_unbounded_e14(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        facts: &FixedPointVignetteInputFacts<'_>,
-    ) -> Result<GpuUploadedFullResolutionGainMap, VignetteCorrectionError> {
-        let prepared_map = facts
-            .lens_shading_map
-            .as_ref()
-            .ok_or(VignetteCorrectionError::MissingLensShadingMap)?;
-        validate_compact_direct_conversion_domain(prepared_map, facts)?;
-        let compact_words = compact_gain_words(prepared_map)?;
-        let compact_bytes = u32_slice_to_le_bytes(&compact_words);
-        let compact_byte_len = u64::try_from(compact_bytes.len()).map_err(|_| {
-            VignetteCorrectionError::FrameDimensionsOverflow {
-                dimensions: facts.frame_dimensions,
-            }
-        })?;
-
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mcraw4vulkan E14 compact fixed lens map"),
-            size: compact_byte_len,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&buffer, 0, &compact_bytes);
-
-        let pixel_count = facts.frame_dimensions.pixel_count().ok_or(
-            VignetteCorrectionError::FrameDimensionsOverflow {
-                dimensions: facts.frame_dimensions,
-            },
-        )?;
-
-        Ok(GpuUploadedFullResolutionGainMap {
-            buffer,
-            frame_dimensions: facts.frame_dimensions,
-            pixel_count,
-            memory_bytes: compact_bytes.len(),
-            fractional_bits: crate::VIGNETTE_GAIN_FRACTIONAL_BITS,
-            source_map_width: prepared_map.width(),
-            source_map_height: prepared_map.height(),
-            source_plane_count: prepared_map.plane_count(),
-            compact_interpolated: true,
         })
     }
 
@@ -832,10 +553,6 @@ impl GpuUploadedFullResolutionGainMap {
         self.memory_bytes
     }
 
-    pub fn fixed_gain_fractional_bits(&self) -> u32 {
-        self.fractional_bits
-    }
-
     pub fn source_map_width(&self) -> usize {
         self.source_map_width
     }
@@ -1005,6 +722,19 @@ impl GpuVignetteCorrectionParams {
                 actual: prepared_map.plane_count(),
             }
         })?;
+        for (extent, nodes) in [
+            (facts.normalization_dimensions.width, source_map_width),
+            (facts.normalization_dimensions.height, source_map_height),
+        ] {
+            let last = u64::from(extent - 1);
+            if last * u64::from(nodes.saturating_sub(1)) > u64::from(u32::MAX)
+                || last * 65_536 > u64::from(u32::MAX)
+            {
+                return Err(VignetteCorrectionError::GpuInvalidTilePlan {
+                    reason: "sensor extent exceeds fixed-point gain interpolation range",
+                });
+            }
+        }
         let (input_black_level, input_black_level_q, output_white_level) = if facts
             .correction_policy
             == VignetteCorrectionPolicy::MotionCamCompatiblePixelDomainV1
@@ -1062,6 +792,7 @@ impl GpuVignetteCorrectionParams {
             frame_dimensions: facts.frame_dimensions,
             normalization_dimensions: facts.normalization_dimensions,
             source_origin: facts.source_origin,
+            source_spacing: facts.source_spacing,
             bayer_pattern_tag: bayer_pattern_tag(facts.bayer_pattern),
             source_map_width,
             source_map_height,
@@ -1171,8 +902,8 @@ impl GpuVignetteCorrectionParams {
             self.normalization_dimensions.height,
             self.source_origin[0],
             self.source_origin[1],
-            0,
-            0,
+            self.source_spacing[0],
+            self.source_spacing[1],
             0,
             0,
             0,
@@ -1193,10 +924,6 @@ impl<'a> GpuVignetteCorrectionOutput<'a> {
             Self::InputPassthrough(buffer) | Self::Corrected(buffer) => buffer,
         }
     }
-
-    pub fn is_passthrough(&self) -> bool {
-        matches!(self, Self::InputPassthrough(_))
-    }
 }
 
 const VIGNETTE_GPU_PARAMS_BYTE_LEN: u64 = 128;
@@ -1209,7 +936,7 @@ fn validate_uploaded_gain_map(
 ) -> Result<(), VignetteCorrectionError> {
     if !gain_map.is_compact_interpolated() {
         return Err(VignetteCorrectionError::GpuInvalidTilePlan {
-            reason: "E14 compact shader requires compact uploaded gain data",
+            reason: "compact shader requires compact uploaded gain data",
         });
     }
     if gain_map.frame_dimensions() != frame_dimensions {

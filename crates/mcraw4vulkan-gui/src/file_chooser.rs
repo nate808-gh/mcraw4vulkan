@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::gui_process::configure_gui_process;
 
+const POWERSHELL: &str = "powershell.exe";
+const ZENITY: &str = "zenity";
+const KDIALOG: &str = "kdialog";
+const OSASCRIPT: &str = "osascript";
 const UNAVAILABLE_MESSAGE: &str = "File chooser unavailable. Use drag and drop.";
 const WINDOWS_CANCEL_MARKER: &str = "__MCRAW4VULKAN_CHOOSER_CANCELLED__";
 const MAX_SELECTION_BYTES: usize = 4 * 1024 * 1024;
@@ -42,12 +46,12 @@ pub struct PendingFileChooser {
 
 #[derive(Debug)]
 enum PendingFileChooserInner {
-    Running(RunningChooser),
+    Running(Box<RunningChooser>),
 }
 
 #[derive(Debug)]
 struct RunningChooser {
-    kind: ChooserKind,
+    program: &'static str,
     process: ProcessHandle,
     literal_executable: bool,
     stdout: ChooserReader,
@@ -71,23 +75,10 @@ struct CapturedOutput {
     truncated: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChooserKind {
-    #[cfg(any(target_os = "linux", test))]
-    Zenity,
-    #[cfg(target_os = "linux")]
-    Kdialog,
-    #[cfg(any(target_os = "windows", test))]
-    PowerShell,
-    #[cfg(any(target_os = "macos", test))]
-    Osascript,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChooserCommand {
     program: &'static str,
     args: Vec<&'static str>,
-    kind: ChooserKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,14 +109,13 @@ fn start_ffmpeg_platform_chooser() -> FileChooserStart {
     #[cfg(target_os = "linux")]
     {
         let zenity = ChooserCommand {
-            program: "zenity",
+            program: ZENITY,
             args: vec!["--file-selection", "--title=Locate FFmpeg executable"],
-            kind: ChooserKind::Zenity,
         };
         match start_one_chooser(&zenity, &mut spawn_command) {
             FileChooserStart::Ready(FileChooserOutcome::Unavailable(_)) => start_one_chooser(
                 &ChooserCommand {
-                    program: "kdialog",
+                    program: KDIALOG,
                     args: vec![
                         "--getopenfilename",
                         ".",
@@ -133,7 +123,6 @@ fn start_ffmpeg_platform_chooser() -> FileChooserStart {
                         "--title",
                         "Locate FFmpeg executable",
                     ],
-                    kind: ChooserKind::Kdialog,
                 },
                 &mut spawn_command,
             ),
@@ -144,8 +133,7 @@ fn start_ffmpeg_platform_chooser() -> FileChooserStart {
     {
         start_one_chooser(
             &ChooserCommand {
-                program: "powershell.exe",
-                kind: ChooserKind::PowerShell,
+                program: POWERSHELL,
                 args: vec![
                     "-NoProfile",
                     "-STA",
@@ -160,8 +148,7 @@ fn start_ffmpeg_platform_chooser() -> FileChooserStart {
     {
         start_one_chooser(
             &ChooserCommand {
-                program: "osascript",
-                kind: ChooserKind::Osascript,
+                program: OSASCRIPT,
                 args: vec![
                     "-e",
                     "POSIX path of (choose file with prompt \"Locate FFmpeg executable\")",
@@ -178,30 +165,27 @@ fn start_ffmpeg_platform_chooser() -> FileChooserStart {
     }
 }
 
-pub fn start_lens_profile_chooser() -> FileChooserStart {
+pub fn start_pipe_output_folder_chooser() -> FileChooserStart {
     #[cfg(target_os = "linux")]
     {
         let zenity = ChooserCommand {
-            program: "zenity",
+            program: ZENITY,
             args: vec![
                 "--file-selection",
-                "--title=Select Gyroflow lens calibration JSON",
-                "--file-filter=JSON lens profiles | *.json *.JSON",
+                "--directory",
+                "--title=Select Pipe Output Folder",
             ],
-            kind: ChooserKind::Zenity,
         };
         match start_one_chooser(&zenity, &mut spawn_command) {
             FileChooserStart::Ready(FileChooserOutcome::Unavailable(_)) => start_one_chooser(
                 &ChooserCommand {
-                    program: "kdialog",
+                    program: KDIALOG,
                     args: vec![
-                        "--getopenfilename",
+                        "--getexistingdirectory",
                         ".",
-                        "*.json *.JSON",
                         "--title",
-                        "Select Gyroflow lens calibration JSON",
+                        "Select Pipe Output Folder",
                     ],
-                    kind: ChooserKind::Kdialog,
                 },
                 &mut spawn_command,
             ),
@@ -212,13 +196,12 @@ pub fn start_lens_profile_chooser() -> FileChooserStart {
     {
         start_one_chooser(
             &ChooserCommand {
-                program: "powershell.exe",
-                kind: ChooserKind::PowerShell,
+                program: POWERSHELL,
                 args: vec![
                     "-NoProfile",
                     "-STA",
                     "-Command",
-                    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; try { $d.Title = 'Select Gyroflow lens calibration JSON'; $d.Filter = 'JSON lens profiles (*.json)|*.json'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.WriteLine($d.FileName) } else { [Console]::Out.WriteLine('__MCRAW4VULKAN_CHOOSER_CANCELLED__') } } finally { $d.Dispose() }",
+                    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; try { $d.Description = 'Select Pipe Output Folder'; $d.ShowNewFolderButton = $false; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.WriteLine($d.SelectedPath) } else { [Console]::Out.WriteLine('__MCRAW4VULKAN_CHOOSER_CANCELLED__') } } finally { $d.Dispose() }",
                 ],
             },
             &mut spawn_command,
@@ -228,11 +211,10 @@ pub fn start_lens_profile_chooser() -> FileChooserStart {
     {
         start_one_chooser(
             &ChooserCommand {
-                program: "osascript",
-                kind: ChooserKind::Osascript,
+                program: OSASCRIPT,
                 args: vec![
                     "-e",
-                    "POSIX path of (choose file with prompt \"Select Gyroflow lens calibration JSON\" of type {\"public.json\"})",
+                    r#"POSIX path of (choose folder with prompt "Select Pipe Output Folder")"#,
                 ],
             },
             &mut spawn_command,
@@ -241,7 +223,71 @@ pub fn start_lens_profile_chooser() -> FileChooserStart {
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         FileChooserStart::Ready(FileChooserOutcome::Unavailable(
-            "Lens profile chooser unavailable on this platform.".into(),
+            "Directory chooser unavailable on this platform.".into(),
+        ))
+    }
+}
+
+pub fn start_json_file_chooser() -> FileChooserStart {
+    #[cfg(target_os = "linux")]
+    {
+        let zenity = ChooserCommand {
+            program: ZENITY,
+            args: vec![
+                "--file-selection",
+                "--title=Select JSON profile",
+                "--file-filter=JSON profiles | *.json *.JSON",
+            ],
+        };
+        match start_one_chooser(&zenity, &mut spawn_command) {
+            FileChooserStart::Ready(FileChooserOutcome::Unavailable(_)) => start_one_chooser(
+                &ChooserCommand {
+                    program: KDIALOG,
+                    args: vec![
+                        "--getopenfilename",
+                        ".",
+                        "*.json *.JSON",
+                        "--title",
+                        "Select JSON profile",
+                    ],
+                },
+                &mut spawn_command,
+            ),
+            outcome => outcome,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        start_one_chooser(
+            &ChooserCommand {
+                program: POWERSHELL,
+                args: vec![
+                    "-NoProfile",
+                    "-STA",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; try { $d.Title = 'Select JSON profile'; $d.Filter = 'JSON profiles (*.json)|*.json'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.WriteLine($d.FileName) } else { [Console]::Out.WriteLine('__MCRAW4VULKAN_CHOOSER_CANCELLED__') } } finally { $d.Dispose() }",
+                ],
+            },
+            &mut spawn_command,
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        start_one_chooser(
+            &ChooserCommand {
+                program: OSASCRIPT,
+                args: vec![
+                    "-e",
+                    "POSIX path of (choose file with prompt \"Select JSON profile\" of type {\"public.json\"})",
+                ],
+            },
+            &mut spawn_command,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        FileChooserStart::Ready(FileChooserOutcome::Unavailable(
+            "JSON file chooser unavailable on this platform.".into(),
         ))
     }
 }
@@ -285,7 +331,7 @@ fn start_one_chooser(
     spawner: &mut impl FnMut(&ChooserCommand) -> io::Result<ProcessHandle>,
 ) -> FileChooserStart {
     match spawner(command) {
-        Ok(process) => FileChooserStart::Pending(PendingFileChooser::new(command.kind, process)),
+        Ok(process) => FileChooserStart::Pending(PendingFileChooser::new(command.program, process)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => FileChooserStart::Ready(
             FileChooserOutcome::Unavailable(UNAVAILABLE_MESSAGE.to_string()),
         ),
@@ -307,16 +353,16 @@ fn spawn_command(command: &ChooserCommand) -> io::Result<ProcessHandle> {
 }
 
 impl PendingFileChooser {
-    fn new(kind: ChooserKind, process: ProcessHandle) -> Self {
-        let mut chooser = Self::own_process(kind, process);
+    fn new(program: &'static str, process: ProcessHandle) -> Self {
+        let mut chooser = Self::own_process(program, process);
         chooser.start_readers();
         chooser
     }
 
-    fn own_process(kind: ChooserKind, process: ProcessHandle) -> Self {
+    fn own_process(program: &'static str, process: ProcessHandle) -> Self {
         Self {
-            inner: Some(PendingFileChooserInner::Running(RunningChooser {
-                kind,
+            inner: Some(PendingFileChooserInner::Running(Box::new(RunningChooser {
+                program,
                 process,
                 literal_executable: false,
                 stdout: ChooserReader::default(),
@@ -326,7 +372,7 @@ impl PendingFileChooser {
                 stop_sent: false,
                 failure: None,
                 next_process_poll: Instant::now(),
-            })),
+            }))),
         }
     }
 
@@ -376,7 +422,7 @@ impl PendingFileChooser {
         let Some(PendingFileChooserInner::Running(running)) = self.inner.take() else {
             unreachable!()
         };
-        FileChooserPoll::Ready(collect_finished_chooser(running))
+        FileChooserPoll::Ready(collect_finished_chooser(*running))
     }
 }
 
@@ -522,7 +568,7 @@ fn collect_finished_chooser(running: RunningChooser) -> FileChooserOutcome {
         return FileChooserOutcome::Failed("File chooser returned invalid UTF-8.".into());
     };
     let outcome = classify_output(
-        running.kind,
+        running.program,
         ChooserOutput {
             success: status.success(),
             code: status.code(),
@@ -555,10 +601,9 @@ fn literal_executable_path(bytes: &[u8]) -> FileChooserOutcome {
     }
 }
 
-fn classify_output(kind: ChooserKind, output: ChooserOutput) -> FileChooserOutcome {
+fn classify_output(program: &'static str, output: ChooserOutput) -> FileChooserOutcome {
     if output.success {
-        #[cfg(any(target_os = "windows", test))]
-        if kind == ChooserKind::PowerShell {
+        if program == POWERSHELL {
             if output.stdout == format!("{WINDOWS_CANCEL_MARKER}\r\n")
                 || output.stdout == format!("{WINDOWS_CANCEL_MARKER}\n")
             {
@@ -573,13 +618,13 @@ fn classify_output(kind: ChooserKind, output: ChooserOutput) -> FileChooserOutco
                 return FileChooserOutcome::Failed("File chooser returned invalid output.".into());
             }
         }
-        let paths = parse_selected_paths(&output.stdout, kind);
+        let paths = parse_newline_paths(&output.stdout);
         if paths.is_empty() {
             FileChooserOutcome::Cancelled
         } else {
             FileChooserOutcome::Selected(paths)
         }
-    } else if chooser_cancelled(kind, &output) {
+    } else if chooser_cancelled(program, &output) {
         FileChooserOutcome::Cancelled
     } else {
         let detail: String = output.stderr.trim().chars().take(240).collect();
@@ -591,36 +636,13 @@ fn classify_output(kind: ChooserKind, output: ChooserOutput) -> FileChooserOutco
     }
 }
 
-fn chooser_cancelled(kind: ChooserKind, _output: &ChooserOutput) -> bool {
-    match kind {
-        #[cfg(any(target_os = "linux", test))]
-        ChooserKind::Zenity => _output.code == Some(1),
-        #[cfg(target_os = "linux")]
-        ChooserKind::Kdialog => _output.code == Some(1),
-        #[cfg(any(target_os = "windows", test))]
-        ChooserKind::PowerShell => false,
-        #[cfg(any(target_os = "macos", test))]
-        ChooserKind::Osascript => {
-            _output.code == Some(1)
-                && _output
-                    .stderr
-                    .to_ascii_lowercase()
-                    .contains("user canceled")
+fn chooser_cancelled(program: &str, output: &ChooserOutput) -> bool {
+    output.code == Some(1)
+        && match program {
+            ZENITY | KDIALOG => true,
+            OSASCRIPT => output.stderr.to_ascii_lowercase().contains("user canceled"),
+            _ => false,
         }
-    }
-}
-
-fn parse_selected_paths(output: &str, kind: ChooserKind) -> Vec<PathBuf> {
-    match kind {
-        #[cfg(any(target_os = "linux", test))]
-        ChooserKind::Zenity => parse_newline_paths(output),
-        #[cfg(target_os = "linux")]
-        ChooserKind::Kdialog => parse_newline_paths(output),
-        #[cfg(any(target_os = "windows", test))]
-        ChooserKind::PowerShell => parse_newline_paths(output),
-        #[cfg(any(target_os = "macos", test))]
-        ChooserKind::Osascript => parse_newline_paths(output),
-    }
 }
 
 fn parse_newline_paths(output: &str) -> Vec<PathBuf> {
@@ -632,10 +654,10 @@ fn parse_newline_paths(output: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn zenity_command() -> ChooserCommand {
     ChooserCommand {
-        program: "zenity",
+        program: ZENITY,
         args: vec![
             "--file-selection",
             "--multiple",
@@ -644,14 +666,13 @@ fn zenity_command() -> ChooserCommand {
             "--file-filter=MotionCam RAW files | *.mcraw *.MCRAW",
             "--file-filter=All files | *",
         ],
-        kind: ChooserKind::Zenity,
     }
 }
 
 #[cfg(target_os = "linux")]
 fn kdialog_command() -> ChooserCommand {
     ChooserCommand {
-        program: "kdialog",
+        program: KDIALOG,
         args: vec![
             "--getopenfilename",
             ".",
@@ -659,7 +680,6 @@ fn kdialog_command() -> ChooserCommand {
             "--multiple",
             "--separate-output",
         ],
-        kind: ChooserKind::Kdialog,
     }
 }
 
@@ -667,16 +687,15 @@ fn kdialog_command() -> ChooserCommand {
 fn powershell_command() -> ChooserCommand {
     const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.OpenFileDialog; try { $dialog.Title = 'Add MotionCam RAW files'; $dialog.Filter = 'MotionCam RAW files (*.mcraw)|*.mcraw|All files (*.*)|*.*'; $dialog.Multiselect = $true; if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dialog.FileNames | ForEach-Object { [Console]::Out.WriteLine($_) } } else { [Console]::Out.WriteLine('__MCRAW4VULKAN_CHOOSER_CANCELLED__') } } finally { $dialog.Dispose() }";
     ChooserCommand {
-        program: "powershell.exe",
+        program: POWERSHELL,
         args: vec!["-NoProfile", "-STA", "-Command", SCRIPT],
-        kind: ChooserKind::PowerShell,
     }
 }
 
 #[cfg(target_os = "macos")]
 fn osascript_command() -> ChooserCommand {
     ChooserCommand {
-        program: "osascript",
+        program: OSASCRIPT,
         args: vec![
             "-e",
             "set chosenFiles to choose file with prompt \"Add MotionCam RAW files\" of type {\"mcraw\"} with multiple selections allowed",
@@ -691,6 +710,5 @@ fn osascript_command() -> ChooserCommand {
             "-e",
             "return outputText",
         ],
-        kind: ChooserKind::Osascript,
     }
 }

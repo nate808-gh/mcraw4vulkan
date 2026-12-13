@@ -1,11 +1,9 @@
-use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::{
     PIPE_AUDIO_FILE_SUFFIX, PIPE_METADATA_FILE_SUFFIX,
     PIPE_PRORES_FILE_SUFFIX as PRORES_OUTPUT_FILE_SUFFIX,
     PIPE_PRORES_SIDECAR_SUFFIX as PRORES_OUTPUT_SIDECAR_SUFFIX, PipeExampleFacts,
-    pipe_example_facts_for_input,
 };
 
 use crate::movie_export::ExportOutputKind;
@@ -34,14 +32,8 @@ pub enum PipeExamplePanel {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeExample {
-    pub input_path: PathBuf,
-    pub facts: PipeExampleFacts,
-    pub decode_mode: DecodeMode,
-    pub optimizer_profile: OptimizerProfile,
-    pub vignette_correction: bool,
     pub simple_command: String,
     pub command: String,
-    pub output_file_name: String,
     pub target: CommandTarget,
 }
 
@@ -92,102 +84,62 @@ impl CommandTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PipeExampleError {
-    message: String,
-}
-
-impl PipeExampleError {
-    fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
-impl fmt::Display for PipeExampleError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for PipeExampleError {}
-
-pub fn example_for_selected_file(
-    selected: Option<&Path>,
-    decode_mode: DecodeMode,
-    optimizer_profile: OptimizerProfile,
-    vignette_correction: bool,
-) -> PipeExamplePanel {
-    example_for_selected_file_with_facts(
-        selected,
-        decode_mode,
-        optimizer_profile,
-        vignette_correction,
-        |input_path| {
-            pipe_example_facts_for_input(input_path)
-                .map_err(|error| PipeExampleError::new(error.to_string()))
-        },
-    )
-}
-
-pub fn example_for_selected_file_with_facts(
-    selected: Option<&Path>,
-    decode_mode: DecodeMode,
-    optimizer_profile: OptimizerProfile,
-    vignette_correction: bool,
-    facts_source: impl FnOnce(&Path) -> Result<PipeExampleFacts, PipeExampleError>,
-) -> PipeExamplePanel {
-    let Some(input_path) = selected else {
-        return PipeExamplePanel::Message(NO_SELECTED_FILE_MESSAGE.to_string());
-    };
-
-    let facts = match facts_source(input_path) {
-        Ok(facts) => facts,
-        Err(error) => {
-            return PipeExamplePanel::Error(format!("Could not read PIPE example facts: {error}"));
-        }
-    };
-
-    PipeExamplePanel::Example(build_pipe_example(
-        input_path,
-        facts,
-        decode_mode,
-        optimizer_profile,
-        vignette_correction,
-        current_command_target(),
-    ))
-}
-
-pub fn build_pipe_example(
+pub fn build_pipe_example_with_profile(
     input_path: &Path,
     facts: PipeExampleFacts,
     decode_mode: DecodeMode,
     optimizer_profile: OptimizerProfile,
     vignette_correction: bool,
     target: CommandTarget,
+    profile: Option<&Path>,
 ) -> PipeExample {
+    let mut settings = pipe_settings_flags(decode_mode, optimizer_profile, vignette_correction);
+    let mut stage_profile = String::new();
+    // The rendered recipe runs PIPE in its own scratch directory. Copy the
+    // selected file there before changing directory, including on Windows
+    // where arbitrary profile path text must not enter a cmd.exe command line.
+    if let Some(profile) = profile.filter(|_| vignette_correction) {
+        settings.push_str(" --custom-vignette-map custom-vignette.json");
+        stage_profile = match target {
+            CommandTarget::Windows => format!(
+                "Copy-Item -LiteralPath {} -Destination (Join-Path $tmpDir.FullName 'custom-vignette.json'); ",
+                powershell_quote(&path_text(profile))
+            ),
+            CommandTarget::Linux | CommandTarget::Macos => format!(
+                "&& cat < {} > \"$tmpdir/custom-vignette.json\" ",
+                unix_quote(&path_text(profile))
+            ),
+        };
+    }
     let output_file_name = output_file_name_for_input(input_path);
     let simple_command = SIMPLE_COMMAND.to_string();
-    let command = command_for_target(
-        input_path,
-        &facts,
-        decode_mode,
-        optimizer_profile,
-        vignette_correction,
-        target,
-        &output_file_name,
-    );
+    let command = match target {
+        CommandTarget::Linux => linux_command(
+            input_path,
+            &facts,
+            &settings,
+            &stage_profile,
+            &output_file_name,
+        ),
+        CommandTarget::Windows => windows_command(
+            input_path,
+            &facts,
+            &settings,
+            &stage_profile,
+            &output_file_name,
+        ),
+        CommandTarget::Macos => macos_command(
+            input_path,
+            &facts,
+            &settings,
+            &stage_profile,
+            &output_file_name,
+        ),
+    };
 
     PipeExample {
-        input_path: input_path.to_path_buf(),
-        facts,
-        decode_mode,
-        optimizer_profile,
-        vignette_correction,
         simple_command,
         command,
-        output_file_name,
         target,
     }
 }
@@ -202,53 +154,14 @@ pub fn current_command_target() -> CommandTarget {
     }
 }
 
-fn command_for_target(
-    input_path: &Path,
-    facts: &PipeExampleFacts,
-    decode_mode: DecodeMode,
-    optimizer_profile: OptimizerProfile,
-    vignette_correction: bool,
-    target: CommandTarget,
-    output_file_name: &str,
-) -> String {
-    match target {
-        CommandTarget::Linux => linux_command(
-            input_path,
-            facts,
-            decode_mode,
-            optimizer_profile,
-            vignette_correction,
-            output_file_name,
-        ),
-        CommandTarget::Windows => windows_command(
-            input_path,
-            facts,
-            decode_mode,
-            optimizer_profile,
-            vignette_correction,
-            output_file_name,
-        ),
-        CommandTarget::Macos => macos_command(
-            input_path,
-            facts,
-            decode_mode,
-            optimizer_profile,
-            vignette_correction,
-            output_file_name,
-        ),
-    }
-}
-
 fn linux_command(
     input_path: &Path,
     facts: &PipeExampleFacts,
-    decode_mode: DecodeMode,
-    optimizer_profile: OptimizerProfile,
-    vignette_correction: bool,
+    settings: &str,
+    stage_profile: &str,
     output_file_name: &str,
 ) -> String {
     let encoder_args = render_encoder_args(facts, CommandTarget::Linux);
-    let settings = pipe_settings_flags(decode_mode, optimizer_profile, vignette_correction);
     let stem = file_stem_text(input_path);
     let mux_command = unix_mux_command(facts);
     let output_sidecar_file_name = output_sidecar_file_name_for_input(input_path);
@@ -260,13 +173,14 @@ fn linux_command(
             "in_abs=\"$in\"; case \"$in_abs\" in /*) ;; *) in_abs=\"$(pwd)/$in_abs\";; esac; ",
             "tmpdir=$(mktemp -d \"${{outdir}}/${{base}}-tmp.XXXXXX\") && trap 'rm -fr \"$tmpdir\"' EXIT ",
             "&& tmp_video=\"${{tmpdir}}/${{base}}-video.mov\" && tmp_mux=\"${{tmpdir}}/${{base}}-mux.mov\" && producer_sidecar=\"${{tmpdir}}/${{base}}{producer_sidecar_suffix}\" && wav=\"${{tmpdir}}/${{base}}{audio_suffix}\" ",
-            "&& ( cd \"$tmpdir\" && mcraw4vulkan pipe {settings} \"$in_abs\" ) | ffmpeg {encoder_args} \"$tmp_video\" ",
+            "{stage_profile}&& ( cd \"$tmpdir\" && mcraw4vulkan pipe {settings} \"$in_abs\" ) | ffmpeg {encoder_args} \"$tmp_video\" ",
             "&& {mux_command} && mv \"$producer_sidecar\" \"$sidecar\" && mv \"$tmp_mux\" \"$out\" )"
         ),
         input = unix_quote(&path_text(input_path)),
         base = unix_quote(&stem),
         output = unix_quote(&format!("./{output_file_name}")),
         output_sidecar = unix_quote(&format!("./{output_sidecar_file_name}")),
+        stage_profile = stage_profile,
         settings = settings,
         encoder_args = encoder_args,
         producer_sidecar_suffix = PIPE_METADATA_FILE_SUFFIX,
@@ -278,13 +192,11 @@ fn linux_command(
 fn windows_command(
     input_path: &Path,
     facts: &PipeExampleFacts,
-    decode_mode: DecodeMode,
-    optimizer_profile: OptimizerProfile,
-    vignette_correction: bool,
+    settings: &str,
+    stage_profile: &str,
     output_file_name: &str,
 ) -> String {
     let encoder_args = render_encoder_args(facts, CommandTarget::Windows);
-    let settings = pipe_settings_flags(decode_mode, optimizer_profile, vignette_correction);
     let stem = file_stem_text(input_path);
     let cmd_switches = windows_cmd_switches();
     let mux_command = windows_mux_command(facts);
@@ -299,7 +211,7 @@ fn windows_command(
             "try {{ ",
             "$tmpDir = New-Item -ItemType Directory -Path (Join-Path $outDir ($base + '-tmp.' + [System.Guid]::NewGuid().ToString('N').Substring(0, 6))); ",
             "$tmpVideo = Join-Path $tmpDir.FullName ($base + '-video.mov'); $tmpMux = Join-Path $tmpDir.FullName ($base + '-mux.mov'); $producerSidecar = Join-Path $tmpDir.FullName ($base + '{producer_sidecar_suffix}'); $wav = Join-Path $tmpDir.FullName ($base + '{audio_suffix}'); ",
-            "Push-Location -LiteralPath $tmpDir.FullName; try {{ cmd.exe{cmd_switches} \"mcraw4vulkan.exe pipe {settings} `\"$inAbs`\" | ffmpeg.exe {encoder_args} `\"$tmpVideo`\"\"; if ($LASTEXITCODE -ne 0) {{ throw \"PIPE or FFmpeg video stage failed with exit code $LASTEXITCODE\" }} }} finally {{ Pop-Location }}; ",
+            "{stage_profile}Push-Location -LiteralPath $tmpDir.FullName; try {{ cmd.exe{cmd_switches} \"mcraw4vulkan.exe pipe {settings} `\"$inAbs`\" | ffmpeg.exe {encoder_args} `\"$tmpVideo`\"\"; if ($LASTEXITCODE -ne 0) {{ throw \"PIPE or FFmpeg video stage failed with exit code $LASTEXITCODE\" }} }} finally {{ Pop-Location }}; ",
             "{mux_command}; Move-Item -LiteralPath $producerSidecar -Destination $sidecar; Move-Item -LiteralPath $tmpMux -Destination $out ",
             "}} finally {{ if ($tmpDir) {{ Remove-Item -LiteralPath $tmpDir.FullName -Recurse -Force -ErrorAction SilentlyContinue }} }}"
         ),
@@ -308,6 +220,7 @@ fn windows_command(
         output = powershell_quote(output_file_name),
         output_sidecar = powershell_quote(&output_sidecar_file_name),
         cmd_switches = cmd_switches,
+        stage_profile = stage_profile,
         settings = settings,
         encoder_args = encoder_args,
         producer_sidecar_suffix = PIPE_METADATA_FILE_SUFFIX,
@@ -323,13 +236,11 @@ fn windows_cmd_switches() -> String {
 fn macos_command(
     input_path: &Path,
     facts: &PipeExampleFacts,
-    decode_mode: DecodeMode,
-    optimizer_profile: OptimizerProfile,
-    vignette_correction: bool,
+    settings: &str,
+    stage_profile: &str,
     output_file_name: &str,
 ) -> String {
     let encoder_args = render_encoder_args(facts, CommandTarget::Macos);
-    let settings = pipe_settings_flags(decode_mode, optimizer_profile, vignette_correction);
     let stem = file_stem_text(input_path);
     let mux_command = unix_mux_command(facts);
     let output_sidecar_file_name = output_sidecar_file_name_for_input(input_path);
@@ -341,13 +252,14 @@ fn macos_command(
             "in_abs=\"$in\"; case \"$in_abs\" in /*) ;; *) in_abs=\"$(pwd)/$in_abs\";; esac; ",
             "tmpdir=$(mktemp -d \"${{outdir}}/${{base}}-tmp.XXXXXX\") && trap 'rm -fr \"$tmpdir\"' EXIT ",
             "&& tmp_video=\"${{tmpdir}}/${{base}}-video.mov\" && tmp_mux=\"${{tmpdir}}/${{base}}-mux.mov\" && producer_sidecar=\"${{tmpdir}}/${{base}}{producer_sidecar_suffix}\" && wav=\"${{tmpdir}}/${{base}}{audio_suffix}\" ",
-            "&& ( cd \"$tmpdir\" && mcraw4vulkan pipe {settings} \"$in_abs\" ) | ffmpeg {encoder_args} \"$tmp_video\" ",
+            "{stage_profile}&& ( cd \"$tmpdir\" && mcraw4vulkan pipe {settings} \"$in_abs\" ) | ffmpeg {encoder_args} \"$tmp_video\" ",
             "&& {mux_command} && mv \"$producer_sidecar\" \"$sidecar\" && mv \"$tmp_mux\" \"$out\" )"
         ),
         input = unix_quote(&path_text(input_path)),
         base = unix_quote(&stem),
         output = unix_quote(&format!("./{output_file_name}")),
         output_sidecar = unix_quote(&format!("./{output_sidecar_file_name}")),
+        stage_profile = stage_profile,
         settings = settings,
         encoder_args = encoder_args,
         producer_sidecar_suffix = PIPE_METADATA_FILE_SUFFIX,
@@ -427,7 +339,7 @@ pub(crate) fn encoder_args_for(
     output_kind: ExportOutputKind,
 ) -> Vec<String> {
     let mut args = raw_input_args(facts, encoder == ProresEncoder::Vulkan);
-    let aspect = display_aspect_ratio_text(facts);
+    let aspect = setdar_argument(facts);
     args.push(if encoder == ProresEncoder::VideoToolbox {
         videotoolbox_prores_filter(&aspect, output_kind)
     } else {
@@ -467,7 +379,7 @@ pub(crate) fn analysis_hevc_args(facts: &PipeExampleFacts, target: CommandTarget
     let mut args = raw_input_args(facts, vulkan);
     args.push(format!(
         "setsar=1,setdar={},{PRORES_422_CONVERSION}format=p010le{}",
-        display_aspect_ratio_text(facts),
+        setdar_argument(facts),
         if vulkan { ",hwupload" } else { "" }
     ));
     args.extend(
@@ -642,11 +554,16 @@ fn windows_mux_command(facts: &PipeExampleFacts) -> String {
     )
 }
 
-fn display_aspect_ratio_text(facts: &PipeExampleFacts) -> String {
-    format!(
-        "{}/{}",
-        facts.display_aspect_ratio.numerator, facts.display_aspect_ratio.denominator
-    )
+// FFmpeg setdar normally reduces the requested ratio to terms <= 100.
+// Preserve the exact ratio for nonstandard capture windows as well.
+fn setdar_argument(facts: &PipeExampleFacts) -> String {
+    let ratio = facts.display_aspect_ratio;
+    let limit = ratio.numerator.max(ratio.denominator);
+    if limit > 100 {
+        format!("{}/{}:max={limit}", ratio.numerator, ratio.denominator)
+    } else {
+        format!("{}/{}", ratio.numerator, ratio.denominator)
+    }
 }
 
 pub fn optimizer_profile_flag(profile: OptimizerProfile) -> &'static str {

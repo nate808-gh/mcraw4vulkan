@@ -8,14 +8,12 @@ use mcraw4vulkan_gpu::{
     GpuDecodeBackend, GpuDecodeConfig, GpuDecodeScratch, OptionalGpuVignetteCorrection,
 };
 use mcraw4vulkan_mcrawcontainer::{
-    ColorIlluminant, ContainerMetadata, FrameMetadata, LensShadingMap, McrawContainer,
-    SensorArrangement,
+    ContainerMetadata, FrameMetadata, LensShadingMap, McrawContainer, SensorArrangement,
     payload_reader::{PayloadFeeder, PayloadFrame, PayloadReadPlan},
 };
 use mcraw4vulkan_render::{
-    GpuPreviewRenderEncodeOutput, GpuPreviewTextureRenderer, GpuRenderCalibrationIlluminant,
-    GpuRenderColorMetadata, GpuRenderColorMode, GpuRenderColorParams, PreviewRenderConfig,
-    RenderSampleDomain,
+    GpuPreviewRenderEncodeOutput, GpuPreviewTextureRenderer, GpuRenderColorParams,
+    PreviewRenderConfig, RenderSampleDomain,
 };
 use mcraw4vulkan_vignette::{
     FixedPointVignetteInputFacts, GpuUploadedFullResolutionGainMap, GpuVignetteCorrectionParams,
@@ -364,7 +362,7 @@ fn process_cpu_display_payload(
     let frame_number = payload.frame_number_core()?;
     let metadata = container.frame_metadata(frame_number)?;
     let facts =
-        DisplayFrameFacts::from_typed_metadata(container.container_metadata(), metadata, false)?;
+        DisplayFrameFacts::from_typed_metadata(container, frame_number, metadata, false)?;
     cpu_decoder.prepare_compressed(payload.data.len());
     payload.data.copy_into(cpu_decoder.compressed_mut());
     let (decoded, _) = cpu_decoder.decode_loaded_payload_to_decoded_bayer_u16_frame(
@@ -477,7 +475,8 @@ fn process_gpu_display_payload(
     let frame_number = payload.frame_number_core()?;
     let metadata = container.frame_metadata(frame_number)?;
     let facts = DisplayFrameFacts::from_typed_metadata(
-        container.container_metadata(),
+        container,
+        frame_number,
         metadata,
         vignette.enabled,
     )?;
@@ -497,7 +496,7 @@ fn process_gpu_display_payload(
     } else {
         None
     };
-    let preview_config = facts.preview_config(request, vignette.enabled)?;
+    let preview_config = facts.preview_config(request, vignette.enabled);
     let output = if let Some((uploaded, params)) = correction {
         let corrector = vignette
             .vignette_corrector
@@ -601,12 +600,12 @@ fn decode_gpu_display_payload(
                 )
             }
         }
-        FramePayloadLayout::BinnedRaw16Type6 { row_stride } => {
+        FramePayloadLayout::Raw16Type6(type6) => {
             if request.execution_profile == DisplayGpuExecutionProfile::WorkPlanScratchReuse {
                 backend.decode_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_with_vignette_with_scratch(
                     request.payload,
                     request.facts.dimensions,
-                    row_stride,
+                    type6,
                     request.correction,
                     scratch,
                     |device, queue, encoder, decoded| {
@@ -625,7 +624,7 @@ fn decode_gpu_display_payload(
                 backend.decode_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_with_vignette(
                     request.payload,
                     request.facts.dimensions,
-                    row_stride,
+                    type6,
                     request.correction,
                     |device, queue, encoder, decoded| {
                         encode_preview_stage(
@@ -728,7 +727,7 @@ fn render_cpu_bytes_to_preview(
         .as_ref()
         .context("CPU preview upload buffer missing")?;
     backend.queue().write_buffer(buffer, 0, pixel_bytes);
-    let preview_config = facts.preview_config(request, vignette_applied)?;
+    let preview_config = facts.preview_config(request, vignette_applied);
     let mut encoder = backend
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -760,36 +759,47 @@ struct DisplayFrameFacts {
     lens_shading_map: Option<LensShadingMap>,
     input_black_level: [f32; 4],
     output_white_level: u16,
-    source_bits: u16,
     bayer_pattern: BayerPattern,
-    as_shot_neutral: Option<[f64; 3]>,
-    color_metadata: GpuRenderColorMetadata,
+    sdr_color: GpuRenderColorParams,
 }
 
 impl DisplayFrameFacts {
     fn from_typed_metadata(
-        container_metadata: &ContainerMetadata,
+        container: &McrawContainer,
+        frame_number: FrameNumber,
         frame_metadata: &FrameMetadata,
         require_lens_map: bool,
     ) -> Result<Self> {
+        let container_metadata = container.container_metadata();
         let input_black_level = extract_input_black_level(container_metadata, frame_metadata)?;
         let output_white_level = extract_output_white_level(container_metadata, frame_metadata)?;
-        if require_lens_map && frame_metadata.lens_shading_map.is_none() {
-            bail!("frame metadata is missing lensShadingMap");
-        }
+        let lens_shading_map = if require_lens_map {
+            Some(
+                frame_metadata
+                    .embedded_lens_shading_map()
+                    .map_err(|reason| anyhow::anyhow!("{reason}"))?
+                    .context("frame metadata is missing lensShadingMap")?
+                    .clone(),
+            )
+        } else {
+            None
+        };
         let payload_layout = frame_metadata.payload_layout()?;
         Ok(Self {
             dimensions: frame_metadata.dimensions,
             payload_layout,
-            lens_shading_map: frame_metadata.lens_shading_map.clone(),
+            lens_shading_map,
             input_black_level,
             output_white_level,
-            source_bits: source_bits_from_white_level(output_white_level),
             bayer_pattern: bayer_pattern_from_sensor_arrangement(
                 &container_metadata.sensor_arrangement,
             )?,
-            as_shot_neutral: frame_metadata.as_shot_neutral,
-            color_metadata: color_metadata_from_container(container_metadata),
+            sdr_color: crate::display_window::frame_sdr_color(
+                frame_number,
+                container_metadata,
+                container.container_metadata_json(),
+                frame_metadata,
+            )?,
         })
     }
 
@@ -816,35 +826,25 @@ impl DisplayFrameFacts {
         &self,
         request: &DisplayMeasurementRequest,
         vignette_applied: bool,
-    ) -> Result<PreviewRenderConfig> {
-        let color = GpuRenderColorParams::from_metadata(
-            GpuRenderColorMode::MetadataSrgb,
-            self.as_shot_neutral,
-            self.color_metadata,
-        )
-        .map_err(|error| anyhow!("failed to build preview color params: {error}"))?;
-        Ok(PreviewRenderConfig {
+    ) -> PreviewRenderConfig {
+        PreviewRenderConfig {
             dimensions: self.dimensions,
             bayer_pattern: self.bayer_pattern,
-            source_bits: self.source_bits,
             black_level: if vignette_applied {
                 [0.0; 4]
             } else {
                 self.input_black_level
             },
-            white_level: f32::from(self.output_white_level),
             sample_domain: if vignette_applied {
-                RenderSampleDomain::motioncam_compatible_pixel_v1(f32::from(
-                    self.output_white_level,
-                ))
+                crate::display_window::corrected_preview_domain(self.output_white_level)
             } else {
                 RenderSampleDomain::raw(f32::from(self.output_white_level))
             },
-            color,
+            color: self.sdr_color,
             texture_format: request.display.texture_format,
             transfer_mode: request.display.transfer_mode,
             scale_mode: request.display.proxy.preview_scale_mode(self.dimensions),
-        })
+        }
     }
 }
 
@@ -917,11 +917,6 @@ fn extract_output_white_level(
     Ok(rounded as u16)
 }
 
-fn source_bits_from_white_level(white_level: u16) -> u16 {
-    let levels = u32::from(white_level).saturating_add(1).max(2);
-    (u32::BITS - (levels - 1).leading_zeros()) as u16
-}
-
 fn bayer_pattern_from_sensor_arrangement(arrangement: &SensorArrangement) -> Result<BayerPattern> {
     match arrangement {
         SensorArrangement::Rggb => Ok(BayerPattern::Rggb),
@@ -929,38 +924,5 @@ fn bayer_pattern_from_sensor_arrangement(arrangement: &SensorArrangement) -> Res
         SensorArrangement::Gbrg => Ok(BayerPattern::Gbrg),
         SensorArrangement::Bggr => Ok(BayerPattern::Bggr),
         other => bail!("unsupported sensor arrangement for display measurement: {other:?}"),
-    }
-}
-
-fn color_metadata_from_container(container_metadata: &ContainerMetadata) -> GpuRenderColorMetadata {
-    GpuRenderColorMetadata {
-        color_matrix1: container_metadata.color_matrix1.map(|matrix| matrix.values),
-        color_matrix2: container_metadata.color_matrix2.map(|matrix| matrix.values),
-        forward_matrix1: container_metadata
-            .forward_matrix1
-            .map(|matrix| matrix.values),
-        forward_matrix2: container_metadata
-            .forward_matrix2
-            .map(|matrix| matrix.values),
-        illuminant1: container_metadata
-            .color_illuminant1
-            .as_ref()
-            .map(render_illuminant_from_container),
-        illuminant2: container_metadata
-            .color_illuminant2
-            .as_ref()
-            .map(render_illuminant_from_container),
-    }
-}
-
-fn render_illuminant_from_container(
-    illuminant: &ColorIlluminant,
-) -> GpuRenderCalibrationIlluminant {
-    match illuminant {
-        ColorIlluminant::StandardA => GpuRenderCalibrationIlluminant::StandardA,
-        ColorIlluminant::D65 => GpuRenderCalibrationIlluminant::D65,
-        ColorIlluminant::D50 | ColorIlluminant::D55 | ColorIlluminant::Other(_) => {
-            GpuRenderCalibrationIlluminant::Other
-        }
     }
 }

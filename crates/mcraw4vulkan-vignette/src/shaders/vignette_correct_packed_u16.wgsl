@@ -28,8 +28,8 @@ struct Params {
     normalization_height: u32,
     origin_x: u32,
     origin_y: u32,
-    _padding7: u32,
-    _padding8: u32,
+    spacing_x: u32,
+    spacing_y: u32,
     _padding9: u32,
     _padding10: u32,
     _padding11: u32,
@@ -300,6 +300,7 @@ fn compact_plane_index(pixel_index: u32) -> u32 {
     let y = pixel_index / params.frame_width;
     let xe = x & 1u;
     let ye = y & 1u;
+    let green_plane = 1u + ((y ^ select(0u, params.origin_y, params.spacing_y == 1u)) & 1u);
 
     if (params.source_plane_count <= 1u) {
         return 0u;
@@ -308,26 +309,22 @@ fn compact_plane_index(pixel_index: u32) -> u32 {
     if (params.bayer_pattern_tag == 0u) {
         if (xe == 0u && ye == 0u) { return 0u; }
         if (xe == 1u && ye == 1u) { return 3u; }
-        if (ye == 0u) { return 1u; }
-        return 2u;
+        return green_plane;
     }
     if (params.bayer_pattern_tag == 1u) {
         if (xe == 1u && ye == 1u) { return 0u; }
         if (xe == 0u && ye == 0u) { return 3u; }
-        if (ye == 0u) { return 1u; }
-        return 2u;
+        return green_plane;
     }
     if (params.bayer_pattern_tag == 2u) {
         if (xe == 1u && ye == 0u) { return 0u; }
         if (xe == 0u && ye == 1u) { return 3u; }
-        if (ye == 0u) { return 1u; }
-        return 2u;
+        return green_plane;
     }
     if (params.bayer_pattern_tag == 3u) {
         if (xe == 0u && ye == 1u) { return 0u; }
         if (xe == 1u && ye == 0u) { return 3u; }
-        if (ye == 0u) { return 1u; }
-        return 2u;
+        return green_plane;
     }
 
     return ((ye * 2u) + xe) % max(params.source_plane_count, 1u);
@@ -344,8 +341,8 @@ fn compact_gain_q_at(gain_index: u32) -> U64Parts {
 fn compact_gain_q_for_pixel(pixel_index: u32) -> U64Parts {
     let x = pixel_index % params.frame_width;
     let y = pixel_index / params.frame_width;
-    let xp = fixed_axis_position(x + params.origin_x, params.normalization_width, params.source_map_width);
-    let yp = fixed_axis_position(y + params.origin_y, params.normalization_height, params.source_map_height);
+    let xp = fixed_axis_position(x * params.spacing_x + params.origin_x, params.normalization_width, params.source_map_width);
+    let yp = fixed_axis_position(y * params.spacing_y + params.origin_y, params.normalization_height, params.source_map_height);
     let plane = compact_plane_index(pixel_index);
     let plane_len = params.source_map_width * params.source_map_height;
     let plane_base = plane * plane_len;

@@ -323,6 +323,10 @@ impl Sdl2WgpuSurface {
             .map_err(Sdl2WgpuSurfaceError::EventPump)
     }
 
+    pub fn event_subsystem(&self) -> Result<sdl2::EventSubsystem, String> {
+        self.sdl.event()
+    }
+
     pub fn window_id(&self) -> u32 {
         self.window.id()
     }
@@ -408,10 +412,6 @@ impl Sdl2WgpuSurface {
 
     pub fn scale_factor(&self) -> f64 {
         self.size.scale_factor()
-    }
-
-    pub fn surface_configuration(&self) -> Option<&wgpu::SurfaceConfiguration> {
-        self.config.as_ref()
     }
 
     pub fn set_preferred_present_mode(

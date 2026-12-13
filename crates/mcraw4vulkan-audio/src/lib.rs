@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use mcraw4vulkan_core::{AudioSampleRange, AudioTrackInfo, ClipTimingInfo, FrameRate};
+use mcraw4vulkan_core::{AudioSampleRange, AudioTrackInfo};
 use mcraw4vulkan_mcrawcontainer::{AudioSyncInfo, McrawContainer, McrawContainerError};
 use thiserror::Error;
 
@@ -53,12 +53,6 @@ pub struct DecodedAudioInfo {
     pub sample_count: u64,
 }
 
-#[derive(Debug)]
-pub struct DecodedAudioRef<'a> {
-    pub info: DecodedAudioInfo,
-    pub samples: &'a [i16],
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimelineAudioAlignmentInfo {
     pub raw_sample_frames: u64,
@@ -70,29 +64,6 @@ pub struct TimelineAudioAlignmentInfo {
     pub tail_trim_sample_frames: u64,
     pub tail_silence_sample_frames: u64,
     pub target_duration_us: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct AudioVideoTimelineRequest {
-    pub timing: ClipTimingInfo,
-    pub video_frame_count: u64,
-    pub audio_track: Option<AudioTrackInfo>,
-    pub audio_sync_info: Option<AudioSyncInfo>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AudioVideoTimelinePlan {
-    pub playback_frame_rate: FrameRate,
-    pub playback_duration_us: u64,
-    pub video_frame_count: u64,
-    pub audio_track: Option<AudioTrackInfo>,
-    pub audio_alignment: Option<TimelineAudioAlignmentInfo>,
-}
-
-impl AudioVideoTimelinePlan {
-    pub fn audio_is_present(&self) -> bool {
-        self.audio_alignment.is_some()
-    }
 }
 
 #[derive(Debug)]
@@ -255,27 +226,6 @@ impl RawAudioRangeDecoder {
     }
 }
 
-pub fn read_audio_i16<'a>(
-    container: &McrawContainer,
-    range: AudioSampleRange,
-    scratch: &'a mut AudioScratch,
-) -> Result<DecodedAudioRef<'a>, AudioDecodeError> {
-    let track = container
-        .audio_info()
-        .ok_or(AudioDecodeError::AudioUnavailable)?;
-
-    read_audio_range_into_scratch(container, range, track, scratch)?;
-
-    Ok(DecodedAudioRef {
-        info: DecodedAudioInfo {
-            track,
-            start_sample: range.start_sample,
-            sample_count: range.sample_count,
-        },
-        samples: scratch.pcm_samples.as_slice(),
-    })
-}
-
 pub fn read_timeline_aligned_audio<'a>(
     container: &McrawContainer,
     scratch: &'a mut AudioScratch,
@@ -309,28 +259,6 @@ pub fn read_timeline_aligned_audio<'a>(
     })
 }
 
-pub fn plan_audio_video_timeline(
-    request: AudioVideoTimelineRequest,
-) -> Result<AudioVideoTimelinePlan, AudioDecodeError> {
-    let audio_alignment = match request.audio_track {
-        Some(track) => Some(plan_audio_alignment_for_playback(
-            track,
-            track.total_samples,
-            request.audio_sync_info,
-            request.timing.playback_duration_us,
-        )?),
-        None => None,
-    };
-
-    Ok(AudioVideoTimelinePlan {
-        playback_frame_rate: request.timing.playback_frame_rate,
-        playback_duration_us: request.timing.playback_duration_us,
-        video_frame_count: request.video_frame_count,
-        audio_track: request.audio_track,
-        audio_alignment,
-    })
-}
-
 pub fn plan_audio_alignment_for_playback(
     track: AudioTrackInfo,
     source_audio_sample_frames: u64,
@@ -344,32 +272,6 @@ pub fn plan_audio_alignment_for_playback(
         sync_info,
         playback_duration_us,
     )
-}
-
-pub fn align_audio_samples_to_playback_timeline(
-    samples: &mut Vec<i16>,
-    track: AudioTrackInfo,
-    raw_sample_frames: u64,
-    sync_info: Option<AudioSyncInfo>,
-    playback_duration_us: u64,
-) -> Result<TimelineAudioAlignmentInfo, AudioDecodeError> {
-    let channels = usize::from(track.channels);
-    if channels == 0 {
-        return Err(AudioDecodeError::InvalidChannelCount);
-    }
-
-    let source_audio_sample_frames = sample_frames_in_interleaved_samples(samples.len(), channels)?;
-    let alignment = plan_audio_alignment_for_playback_with_raw_sample_frames(
-        track,
-        raw_sample_frames,
-        source_audio_sample_frames,
-        sync_info,
-        playback_duration_us,
-    )?;
-
-    apply_audio_alignment_plan(samples, track, alignment)?;
-
-    Ok(alignment)
 }
 
 fn plan_audio_alignment_for_playback_with_raw_sample_frames(

@@ -172,14 +172,6 @@ impl PipeMovCadence {
         ))
     }
 
-    pub fn from_source_rate_text(text: &str) -> Result<Self, PipeContractError> {
-        let source = FrameRateRational::parse(text)
-            .ok_or_else(|| PipeContractError::new("PIPE frame rate is not a positive rational"))?;
-        Ok(Self::from_bounded_rational(
-            source.approximate_with_max_numerator(PIPE_MAX_MOV_TIMESCALE_NUMERATOR),
-        ))
-    }
-
     fn from_sidecar_fields(
         fps_num: u64,
         fps_den: u64,
@@ -210,10 +202,6 @@ impl PipeMovCadence {
             ));
         }
         Ok(Self::from_bounded_rational(bounded))
-    }
-
-    pub fn ffmpeg_framerate(self) -> String {
-        format!("{}/{}", self.fps_num, self.fps_den)
     }
 
     fn from_bounded_rational(rate: FrameRateRational) -> Self {
@@ -247,20 +235,6 @@ impl FrameRateRational {
         })
     }
 
-    fn parse(text: &str) -> Option<Self> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if let Some((num, den)) = trimmed.split_once('/') {
-            return Self::new(num.trim().parse().ok()?, den.trim().parse().ok()?);
-        }
-        if let Ok(value) = trimmed.parse::<u64>() {
-            return Self::new(value, 1);
-        }
-        parse_decimal_rate(trimmed)
-    }
-
     fn approximate_with_max_numerator(self, max_numerator: u64) -> Self {
         if self.numerator <= max_numerator {
             return self;
@@ -289,19 +263,6 @@ impl FrameRateRational {
             denominator: 1,
         })
     }
-}
-
-fn parse_decimal_rate(text: &str) -> Option<FrameRateRational> {
-    let (whole, fraction) = text.split_once('.')?;
-    let whole: u64 = whole.trim().parse().ok()?;
-    let fraction = fraction.trim();
-    if fraction.is_empty() || !fraction.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-    let scale = 10_u64.checked_pow(u32::try_from(fraction.len()).ok()?)?;
-    let fraction: u64 = fraction.parse().ok()?;
-    let numerator = whole.checked_mul(scale)?.checked_add(fraction)?;
-    FrameRateRational::new(numerator, scale)
 }
 
 fn rounded_scaled_numerator(source_num: u64, source_den: u64, denominator: u64) -> u64 {

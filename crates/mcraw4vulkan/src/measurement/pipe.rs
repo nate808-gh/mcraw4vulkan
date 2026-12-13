@@ -48,6 +48,7 @@ impl PipeProducerMeasurementRunner {
             PipeCliBackend::Gpu,
             &container,
             request.run.selected_frames.len(),
+            None,
         )?;
         let input = InputClipMetrics {
             input_basename: request

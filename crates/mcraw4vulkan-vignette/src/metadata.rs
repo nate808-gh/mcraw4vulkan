@@ -6,8 +6,7 @@ use crate::math::validate_black_level;
 use crate::{
     BAYER_CFA_PLANE_COUNT, PipeF32BayerCorrectionMode, PreparedFixedLensShadingMap,
     PreparedLensShadingMap, VignetteCoordinateMapping, VignetteCorrectionError,
-    VignetteCorrectionMode, VignetteCorrectionOptions, VignetteCorrectionPolicy,
-    VignettePixelDomainFacts,
+    VignetteCorrectionMode, VignetteCorrectionPolicy, VignettePixelDomainFacts,
 };
 
 /// Build the immutable MotionCam correction facts consumed by the PIPE f32
@@ -20,6 +19,37 @@ pub fn motioncam_pipe_f32_bayer_facts<'a>(
     frame: &'a FrameMetadata,
     bayer_pattern: BayerPattern,
     mode: PipeF32BayerCorrectionMode,
+) -> Result<FixedPointVignetteInputFacts<'a>, VignetteCorrectionError> {
+    frame_facts(container, frame, bayer_pattern, mode, None)
+}
+
+/// Bind an operation's spatial choice to this frame's actual levels and coordinate domain.
+pub fn motioncam_pipe_f32_bayer_facts_with_profile<'a>(
+    container: &ContainerMetadata,
+    frame: &'a FrameMetadata,
+    bayer_pattern: BayerPattern,
+    mode: PipeF32BayerCorrectionMode,
+    geometry: mcraw4vulkan_core::ResolvedFrameGeometry,
+    profile: Option<&'a crate::CustomVignetteProfile>,
+) -> Result<FixedPointVignetteInputFacts<'a>, VignetteCorrectionError> {
+    let profile = profile.filter(|_| mode == PipeF32BayerCorrectionMode::MotionCamSpatial);
+    if let Some(profile) = profile {
+        profile.validate_geometry(frame, bayer_pattern, geometry)?;
+    }
+    let facts = frame_facts(container, frame, bayer_pattern, mode, profile)?
+        .with_resolved_geometry(geometry)?;
+    if let Some(profile) = profile {
+        profile.validate_coefficients(&facts)?;
+    }
+    Ok(facts)
+}
+
+fn frame_facts<'a>(
+    container: &ContainerMetadata,
+    frame: &'a FrameMetadata,
+    bayer_pattern: BayerPattern,
+    mode: PipeF32BayerCorrectionMode,
+    profile: Option<&'a crate::CustomVignetteProfile>,
 ) -> Result<FixedPointVignetteInputFacts<'a>, VignetteCorrectionError> {
     let black = if let Some(values) = frame.dynamic_black_level {
         values.map(|value| value as f32)
@@ -59,13 +89,14 @@ pub fn motioncam_pipe_f32_bayer_facts<'a>(
         black,
         white,
     )?;
-    let fixed_map = match mode {
-        PipeF32BayerCorrectionMode::IdentitySpatialGain => None,
-        PipeF32BayerCorrectionMode::MotionCamSpatial => {
+    let fixed_map = match (mode, profile) {
+        (PipeF32BayerCorrectionMode::IdentitySpatialGain, _) => None,
+        (PipeF32BayerCorrectionMode::MotionCamSpatial, Some(profile)) => Some(profile.prepared()),
+        (PipeF32BayerCorrectionMode::MotionCamSpatial, None) => {
             Some(PreparedFixedLensShadingMap::from_typed_map(
                 frame
-                    .lens_shading_map
-                    .as_ref()
+                    .embedded_lens_shading_map()
+                    .map_err(|e| VignetteCorrectionError::InvalidEmbeddedMap(e.to_owned()))?
                     .ok_or(VignetteCorrectionError::MotionCamSpatialMissingLensShadingMap)?,
             )?)
         }
@@ -73,10 +104,43 @@ pub fn motioncam_pipe_f32_bayer_facts<'a>(
     FixedPointVignetteInputFacts::from_input_facts_with_fixed_map(&input, fixed_map)
 }
 
+// The gain grid uses sensor coordinates. Bayer plane and black-level selection
+// continue to use the stored mosaic coordinates, also for binned frames.
+fn map_coordinates(
+    geometry: mcraw4vulkan_core::ResolvedFrameGeometry,
+    spatial: bool,
+) -> (FrameDimensions, [u32; 2], [u32; 2]) {
+    if spatial {
+        if let Some(r) = geometry.sensor_registration {
+            return (r.full, r.origin, r.spacing);
+        }
+    }
+    (geometry.declared, geometry.origin, [1, 1])
+}
+
+fn validate_map_coordinates(
+    image: FrameDimensions,
+    domain: FrameDimensions,
+    origin: [u32; 2],
+    spacing: [u32; 2],
+) -> Result<(), VignetteCorrectionError> {
+    let fits = |n: u32, limit: u32, start: u32, step: u32| {
+        n > 0 && step > 0 && u64::from(start) + u64::from(n) * u64::from(step) <= u64::from(limit)
+    };
+    if fits(image.width, domain.width, origin[0], spacing[0])
+        && fits(image.height, domain.height, origin[1], spacing[1])
+    {
+        Ok(())
+    } else {
+        Err(VignetteCorrectionError::InvalidFrameDimensions { dimensions: image })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VignetteCorrectionInputFacts<'a> {
     pub normalization_dimensions: FrameDimensions,
     pub source_origin: [u32; 2],
+    pub source_spacing: [u32; 2],
     pub layout_identity: [u32; 4],
     pub mode: VignetteCorrectionMode,
     pub correction_policy: VignetteCorrectionPolicy,
@@ -103,17 +167,12 @@ pub struct VignetteCorrectionInputConfig<'a> {
 
 impl<'a> VignetteCorrectionInputFacts<'a> {
     pub(crate) fn validate_coordinates(&self) -> Result<(), VignetteCorrectionError> {
-        if self.source_origin != [0, 0]
-            || self.frame_dimensions.width == 0
-            || self.frame_dimensions.height == 0
-            || self.normalization_dimensions.width < self.frame_dimensions.width
-            || self.normalization_dimensions.height < self.frame_dimensions.height
-        {
-            return Err(VignetteCorrectionError::InvalidFrameDimensions {
-                dimensions: self.frame_dimensions,
-            });
-        }
-        Ok(())
+        validate_map_coordinates(
+            self.frame_dimensions,
+            self.normalization_dimensions,
+            self.source_origin,
+            self.source_spacing,
+        )
     }
 
     pub fn with_resolved_geometry(
@@ -131,9 +190,13 @@ impl<'a> VignetteCorrectionInputFacts<'a> {
                 dimensions: geometry.effective,
             });
         }
-        self.normalization_dimensions = geometry.declared;
         self.frame_dimensions = geometry.effective;
-        self.source_origin = geometry.origin;
+        (
+            self.normalization_dimensions,
+            self.source_origin,
+            self.source_spacing,
+        ) = map_coordinates(geometry, self.lens_shading_map.is_some());
+        self.validate_coordinates()?;
         self.layout_identity = geometry.layout_guess.map_or([0; 4], |g| {
             [
                 g.policy_version,
@@ -188,6 +251,7 @@ impl<'a> VignetteCorrectionInputFacts<'a> {
         Ok(Self {
             normalization_dimensions: frame_dimensions,
             source_origin: [0, 0],
+            source_spacing: [1, 1],
             layout_identity: [0; 4],
             mode,
             correction_policy,
@@ -198,23 +262,6 @@ impl<'a> VignetteCorrectionInputFacts<'a> {
             input_black_level,
             output_white_level,
             pixel_domain,
-        })
-    }
-
-    pub fn from_options(
-        frame_dimensions: FrameDimensions,
-        lens_shading_map: Option<&'a PreparedLensShadingMap<'a>>,
-        options: VignetteCorrectionOptions,
-    ) -> Result<Self, VignetteCorrectionError> {
-        Self::new_with_policy(VignetteCorrectionInputConfig {
-            mode: options.mode,
-            correction_policy: options.correction_policy,
-            coordinate_mapping: options.coordinate_mapping,
-            frame_dimensions,
-            bayer_pattern: options.bayer_pattern,
-            lens_shading_map,
-            input_black_level: options.input_black_level,
-            output_white_level: options.output_white_level,
         })
     }
 
@@ -232,6 +279,7 @@ impl<'a> VignetteCorrectionInputFacts<'a> {
 pub struct FixedPointVignetteInputFacts<'a> {
     pub normalization_dimensions: FrameDimensions,
     pub source_origin: [u32; 2],
+    pub source_spacing: [u32; 2],
     pub layout_identity: [u32; 4],
     pub mode: VignetteCorrectionMode,
     pub correction_policy: VignetteCorrectionPolicy,
@@ -247,17 +295,12 @@ pub struct FixedPointVignetteInputFacts<'a> {
 
 impl<'a> FixedPointVignetteInputFacts<'a> {
     pub(crate) fn validate_coordinates(&self) -> Result<(), VignetteCorrectionError> {
-        if self.source_origin != [0, 0]
-            || self.frame_dimensions.width == 0
-            || self.frame_dimensions.height == 0
-            || self.normalization_dimensions.width < self.frame_dimensions.width
-            || self.normalization_dimensions.height < self.frame_dimensions.height
-        {
-            return Err(VignetteCorrectionError::InvalidFrameDimensions {
-                dimensions: self.frame_dimensions,
-            });
-        }
-        Ok(())
+        validate_map_coordinates(
+            self.frame_dimensions,
+            self.normalization_dimensions,
+            self.source_origin,
+            self.source_spacing,
+        )
     }
 
     pub fn with_resolved_geometry(
@@ -275,9 +318,13 @@ impl<'a> FixedPointVignetteInputFacts<'a> {
                 dimensions: geometry.effective,
             });
         }
-        self.normalization_dimensions = geometry.declared;
         self.frame_dimensions = geometry.effective;
-        self.source_origin = geometry.origin;
+        (
+            self.normalization_dimensions,
+            self.source_origin,
+            self.source_spacing,
+        ) = map_coordinates(geometry, self.lens_shading_map.is_some());
+        self.validate_coordinates()?;
         self.layout_identity = geometry.layout_guess.map_or([0; 4], |g| {
             [
                 g.policy_version,
@@ -287,22 +334,6 @@ impl<'a> FixedPointVignetteInputFacts<'a> {
             ]
         });
         Ok(self)
-    }
-
-    pub fn from_input_facts(
-        facts: &VignetteCorrectionInputFacts<'a>,
-    ) -> Result<Self, VignetteCorrectionError> {
-        let lens_shading_map = facts
-            .lens_shading_map
-            .map(|lens_shading_map| {
-                PreparedFixedLensShadingMap::from_prepared_map_with_policy(
-                    *lens_shading_map,
-                    facts.correction_policy,
-                )
-            })
-            .transpose()?;
-
-        Self::from_input_facts_with_fixed_map(facts, lens_shading_map)
     }
 
     pub fn from_input_facts_with_fixed_map(
@@ -318,6 +349,7 @@ impl<'a> FixedPointVignetteInputFacts<'a> {
         Ok(Self {
             normalization_dimensions: facts.normalization_dimensions,
             source_origin: facts.source_origin,
+            source_spacing: facts.source_spacing,
             layout_identity: facts.layout_identity,
             mode: facts.mode,
             correction_policy: facts.correction_policy,

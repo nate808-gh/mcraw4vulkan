@@ -12,7 +12,6 @@ pub enum DecodeBackendChoice {
 }
 
 impl DecodeBackendChoice {
-    pub const DEFAULT: Self = Self::Gpu;
     pub const CLI_VALUES: &'static str = "gpu|cpu";
 
     pub fn as_str(self) -> &'static str {
@@ -27,14 +26,6 @@ impl DecodeBackendChoice {
             Self::Gpu => "GPU",
             Self::Cpu => "CPU",
         }
-    }
-
-    pub fn is_gpu(self) -> bool {
-        matches!(self, Self::Gpu)
-    }
-
-    pub fn is_cpu(self) -> bool {
-        matches!(self, Self::Cpu)
     }
 }
 

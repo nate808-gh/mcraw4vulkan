@@ -10,7 +10,9 @@ use mcraw4vulkan_display::{
     DisplayTexturePresenter, DisplayTransferStrategy, fit_aspect_preserving,
 };
 use mcraw4vulkan_display_sound::{DisplaySoundError, DisplaySoundPlan, DisplaySoundSession};
-use mcraw4vulkan_gpu::{GpuDecodeBackend, OptionalGpuVignetteCorrection};
+use mcraw4vulkan_gpu::{
+    GpuDecodeBackend, GpuDecodedPackedU16BufferView, OptionalGpuVignetteCorrection,
+};
 use mcraw4vulkan_mcrawcontainer::{
     ColorIlluminant, ContainerMetadata, FrameMetadata, LensShadingMap, McrawContainer,
     SensorArrangement,
@@ -19,21 +21,18 @@ use mcraw4vulkan_mcrawcontainer::{
     },
 };
 use mcraw4vulkan_render::{
-    DisplayRgbTonePolicy, GpuDisplayP999Histogram, GpuP999HistogramConfig, GpuP999HistogramInput,
-    GpuP999HistogramParams, GpuP999HistogramResult, GpuPreviewRenderEncodeOutput,
     GpuPreviewTextureRenderer, GpuRenderCalibrationIlluminant, GpuRenderColorMetadata,
-    GpuRenderColorMode, GpuRenderColorParams, GpuRgbSinkGuard, GpuRgbSinkHighlightDesat,
-    PreviewRenderConfig, PreviewRgbSinkPolicy, PreviewScaleMode, PreviewTextureFormat,
-    PreviewTransferMode, RenderSampleDomain,
+    GpuRenderColorMode, GpuRenderColorParams, PreviewRenderConfig, PreviewScaleMode,
+    PreviewTextureFormat, PreviewTransferMode, RenderSampleDomain,
 };
 use mcraw4vulkan_sdl2_wgpu_surface::{
     RenderFrameContext, RenderFrameStatus, Sdl2WgpuSurface, Sdl2WgpuSurfaceConfig, WindowSize,
 };
 use mcraw4vulkan_vignette::{
-    FixedPointVignetteInputFacts, GpuUploadedFullResolutionGainMap, GpuVignetteCorrectionParams,
-    GpuVignetteCorrector, GpuVignettePackedU16DispatchInput, PreparedFixedLensShadingMap,
-    VignetteCoordinateMapping, VignetteCorrectionInputFacts, VignetteCorrectionMode,
-    VignetteGainMapFingerprint,
+    CustomVignetteProfile, FixedPointVignetteInputFacts, GpuUploadedFullResolutionGainMap,
+    GpuVignetteCorrectionParams, GpuVignetteCorrector, GpuVignettePackedU16DispatchInput,
+    PreparedFixedLensShadingMap, VignetteCoordinateMapping, VignetteCorrectionInputFacts,
+    VignetteCorrectionMode, VignetteGainMapFingerprint,
 };
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Keycode;
@@ -93,7 +92,14 @@ impl DisplayCliSound {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayVignetteMap {
+    Path(PathBuf),
+    Admitted(CustomVignetteProfile),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayCliRunConfig {
+    pub custom_vignette_map: Option<DisplayVignetteMap>,
     pub input_path: PathBuf,
     pub backend: DisplayCliBackend,
     pub vignette: DisplayCliVignette,
@@ -108,6 +114,7 @@ impl DisplayCliRunConfig {
     pub fn production_default(input_path: impl Into<PathBuf>) -> Self {
         Self {
             input_path: input_path.into(),
+            custom_vignette_map: None,
             backend: DisplayCliBackend::Gpu,
             vignette: DisplayCliVignette::NoCorrection,
             vsync: DisplayCliVsync::Vsync,
@@ -516,11 +523,6 @@ pub struct EmbeddedDisplayPreviewPrepared {
 
 impl EmbeddedDisplayPreviewPrepared {
     #[rustfmt::skip]
-    pub fn prepare(config: DisplayCliRunConfig) -> Result<Self> {
-        Self::prepare_cancellable(config, || false)
-    }
-
-    #[rustfmt::skip]
     pub fn prepare_cancellable(
         config: DisplayCliRunConfig,
         cancelled: impl Fn() -> bool,
@@ -535,12 +537,6 @@ impl EmbeddedDisplayPreviewPrepared {
                 cancelled,
             )?,
         })
-    }
-
-    pub fn prepare_with_sound_plan(
-        config: DisplayCliRunConfig,
-    ) -> Result<(Self, Result<DisplaySoundPlan, DisplaySoundError>)> {
-        Self::prepare_with_sound_plan_cancellable(config, || false)
     }
 
     #[rustfmt::skip]
@@ -562,26 +558,6 @@ impl EmbeddedDisplayPreviewPrepared {
 }
 
 impl EmbeddedDisplayPreview {
-    #[rustfmt::skip]
-    pub fn create(
-        config: DisplayCliRunConfig,
-        adapter_info: wgpu::AdapterInfo,
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        surface_format: wgpu::TextureFormat,
-        target: EmbeddedDisplayPreviewTarget,
-    ) -> Result<Self> {
-        let prepared = EmbeddedDisplayPreviewPrepared::prepare(config)?;
-        Self::from_prepared(
-            prepared,
-            adapter_info,
-            device,
-            queue,
-            surface_format,
-            target,
-        )
-    }
-
     #[rustfmt::skip]
     pub fn from_prepared(
         prepared: EmbeddedDisplayPreviewPrepared,
@@ -609,16 +585,6 @@ impl EmbeddedDisplayPreview {
         self.state.resize(target.display_size());
     }
 
-    pub fn render_next_frame(
-        &mut self,
-        target: RenderFrameContext<'_>,
-        preview_target: EmbeddedDisplayPreviewTarget,
-    ) -> Result<EmbeddedDisplayPreviewProgress> {
-        Ok(self
-            .render_next_frame_with_timings(target, preview_target)?
-            .progress)
-    }
-
     pub fn render_next_frame_with_timings(
         &mut self,
         target: RenderFrameContext<'_>,
@@ -632,16 +598,6 @@ impl EmbeddedDisplayPreview {
             progress: embedded_progress_from_display(result.progress),
             timings: result.timings,
         })
-    }
-
-    pub fn present_current_frame(
-        &mut self,
-        target: RenderFrameContext<'_>,
-        preview_target: EmbeddedDisplayPreviewTarget,
-    ) -> Result<EmbeddedDisplayPreviewProgress> {
-        Ok(self
-            .present_current_frame_with_timings(target, preview_target)?
-            .progress)
     }
 
     pub fn present_current_frame_with_timings(
@@ -691,11 +647,11 @@ impl EmbeddedDisplayPreview {
 }
 
 struct DisplayWindowState {
+    custom_profile: Option<CustomVignetteProfile>,
     config: DisplayCliRunConfig,
     display_size: DisplaySize,
     backend: GpuDecodeBackend,
     preview_renderer: GpuPreviewTextureRenderer,
-    display_histogram: Option<GpuDisplayP999Histogram>,
     preview_uploader: Option<CpuPreviewUploadBuffer>,
     presenter: DisplayTexturePresenter,
     source: DisplayWindowSource,
@@ -709,6 +665,7 @@ struct DisplayWindowState {
 }
 
 struct DisplayWindowPreparedState {
+    custom_profile: Option<CustomVignetteProfile>,
     config: DisplayCliRunConfig,
     source: DisplayWindowPreparedSource,
 }
@@ -751,87 +708,6 @@ struct UploadedGainMapCache {
     uploaded: GpuUploadedFullResolutionGainMap,
 }
 
-#[derive(Debug)]
-struct PreviewStageOutput {
-    encoded: GpuPreviewRenderEncodeOutput,
-}
-
-#[derive(Debug)]
-struct DecodedDisplayStage {
-    buffer: wgpu::Buffer,
-    byte_len: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DisplayPreviewTonePolicy {
-    enabled: bool,
-    histogram_config: GpuP999HistogramConfig,
-    rgb_policy: DisplayRgbTonePolicy,
-    histogram_extra_scale: f32,
-}
-
-impl DisplayPreviewTonePolicy {
-    fn for_vignette(vignette: DisplayCliVignette) -> Self {
-        let enabled = vignette == DisplayCliVignette::WithCorrection;
-        let rgb_policy = DisplayRgbTonePolicy::canonical();
-        Self {
-            enabled,
-            histogram_config: GpuP999HistogramConfig::canonical(),
-            rgb_policy,
-            histogram_extra_scale: rgb_policy.extra_scale(enabled),
-        }
-    }
-
-    fn preview_adjustments(
-        self,
-        histogram: Option<GpuP999HistogramResult>,
-    ) -> DisplayPreviewToneAdjustments {
-        let Some(histogram) = histogram else {
-            return DisplayPreviewToneAdjustments::none();
-        };
-        if !self.enabled {
-            return DisplayPreviewToneAdjustments::none();
-        }
-
-        DisplayPreviewToneAdjustments {
-            tone_scale: histogram.final_scale,
-            guard: self
-                .rgb_policy
-                .render_guard((histogram.luma_p999 * histogram.final_scale).max(0.0)),
-            desat: self.rgb_policy.highlight_desat(
-                true,
-                histogram.luma_p999,
-                histogram.final_scale,
-            ),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DisplayPreviewToneAdjustments {
-    tone_scale: f32,
-    guard: GpuRgbSinkGuard,
-    desat: GpuRgbSinkHighlightDesat,
-}
-
-impl DisplayPreviewToneAdjustments {
-    fn none() -> Self {
-        Self {
-            tone_scale: 1.0,
-            guard: GpuRgbSinkGuard::none(),
-            desat: GpuRgbSinkHighlightDesat::none(),
-        }
-    }
-
-    fn preview_rgb_sink_policy(self) -> PreviewRgbSinkPolicy {
-        PreviewRgbSinkPolicy {
-            rgb_sink_tone_scale: self.tone_scale,
-            rgb_sink_guard: self.guard,
-            rgb_sink_desat: self.desat,
-        }
-    }
-}
-
 fn encode_preview_stage(
     preview: &mut GpuPreviewTextureRenderer,
     device: &wgpu::Device,
@@ -840,8 +716,8 @@ fn encode_preview_stage(
     input_buffer: &wgpu::Buffer,
     input_buffer_bytes: u64,
     preview_config: PreviewRenderConfig,
-) -> Result<PreviewStageOutput> {
-    let encoded = preview
+) -> Result<()> {
+    preview
         .encode_render_to_texture(
             device,
             queue,
@@ -851,7 +727,7 @@ fn encode_preview_stage(
             preview_config,
         )
         .map_err(|error| anyhow!("failed to encode display preview texture: {error}"))?;
-    Ok(PreviewStageOutput { encoded })
+    Ok(())
 }
 
 fn display_source_frame_rate_fps(metadata_frame_rate_fps: Option<f64>) -> f64 {
@@ -902,7 +778,22 @@ impl DisplayWindowPreparedState {
             ) => McrawContainer::open_for_display(&config.input_path),
         }
         .with_context(|| format!("opening {}", config.input_path.display()))?;
+        let custom_profile = match (&config.custom_vignette_map, config.vignette) {
+            (_, DisplayCliVignette::NoCorrection) | (None, _) => None,
+            (Some(DisplayVignetteMap::Path(path)), _) => CustomVignetteProfile::admit(true, Some(path))?,
+            (Some(DisplayVignetteMap::Admitted(profile)), _) => Some(profile.clone()),
+        };
         container.prepare_geometry_with_cancel(cancelled)?;
+        if let Some(profile) = &custom_profile {
+            let number = FrameNumber(0);
+            let pattern = bayer_pattern_from_sensor(&container.container_metadata().sensor_arrangement)
+                .context("unsupported Bayer arrangement for display")?;
+            profile.validate_geometry(
+                container.frame_metadata(number)?,
+                pattern,
+                container.resolved_frame_geometry(number)?,
+            )?;
+        }
 
         let source = DisplayWindowPreparedSource::prepare(
             &config.input_path,
@@ -912,6 +803,7 @@ impl DisplayWindowPreparedState {
         )?;
 
         Ok(Self {
+            custom_profile,
             config,
             source,
         })
@@ -957,6 +849,7 @@ impl DisplayWindowState {
         sound: Option<DisplaySoundSession>,
     ) -> Result<Self> {
         let DisplayWindowPreparedState {
+            custom_profile,
             config,
             source,
         } = prepared;
@@ -978,14 +871,6 @@ impl DisplayWindowState {
         )?;
         let preview_renderer = GpuPreviewTextureRenderer::new(backend.device())
             .map_err(|error| anyhow!("creating display preview renderer: {error}"))?;
-        let display_histogram = if config.vignette == DisplayCliVignette::WithCorrection {
-            Some(
-                GpuDisplayP999Histogram::new(backend.device())
-                    .map_err(|error| anyhow!("creating display p999 histogram: {error}"))?,
-            )
-        } else {
-            None
-        };
         let preview_uploader = match config.backend {
             DisplayCliBackend::Cpu => Some(CpuPreviewUploadBuffer::default()),
             DisplayCliBackend::Gpu => None,
@@ -1007,13 +892,16 @@ impl DisplayWindowState {
             config.input_path.display(),
             source.frame_count()
         );
+        if let Some(profile) = &custom_profile {
+            eprintln!("display custom vignette map: {}", profile.path().display());
+        }
 
         Ok(Self {
+            custom_profile,
             config,
             display_size,
             backend,
             preview_renderer,
-            display_histogram,
             preview_uploader,
             presenter,
             source,
@@ -1071,7 +959,11 @@ impl DisplayWindowState {
         };
 
         let displayed_frame_index = self.source.next_frame_index;
-        let facts = self.source.frame_facts(frame.frame_number_core()?)?;
+        let facts = self.source.frame_facts(
+            frame.frame_number_core()?,
+            self.config.vignette,
+            self.custom_profile.as_ref(),
+        )?;
         match self.config.backend {
             DisplayCliBackend::Gpu => self.render_gpu_frame(&facts, &frame)?,
             DisplayCliBackend::Cpu => self.render_cpu_frame(&facts, &frame)?,
@@ -1129,7 +1021,11 @@ impl DisplayWindowState {
             }
         };
 
-        let facts = self.source.frame_facts(frame.frame_number_core()?)?;
+        let facts = self.source.frame_facts(
+            frame.frame_number_core()?,
+            self.config.vignette,
+            self.custom_profile.as_ref(),
+        )?;
         match self.config.backend {
             DisplayCliBackend::Gpu => self.render_gpu_frame(&facts, &frame)?,
             DisplayCliBackend::Cpu => self.render_cpu_frame(&facts, &frame)?,
@@ -1161,160 +1057,60 @@ impl DisplayWindowState {
     }
 
     fn render_gpu_frame(&mut self, facts: &DisplayFrameFacts, frame: &PayloadFrame) -> Result<()> {
-        if self.config.vignette == DisplayCliVignette::WithCorrection {
-            return self.render_gpu_frame_with_vignette(facts, frame);
-        }
-
         let preview_config = facts.preview_config(
-            DisplayCliVignette::NoCorrection,
+            self.config.vignette,
             self.preview_resolution_mode
                 .preview_scale_mode(facts.dimensions),
-        )?;
-        let backend = &mut self.backend;
-        let preview = &mut self.preview_renderer;
-        let output = match facts.payload_layout {
-            FramePayloadLayout::CompressedRawcodecType7 => backend
-                .decode_raw_payload_packed_u16_gpu_stage_no_readback_with_vignette(
-                    frame.data.as_slice(),
-                    facts.geometry.extraction(),
-                    None,
-                    |device, queue, encoder, decoded| {
-                        encode_preview_stage(
-                            preview,
-                            device,
-                            queue,
-                            encoder,
-                            decoded.buffer,
-                            decoded.byte_len,
-                            preview_config,
-                        )
-                    },
-                )?,
-            FramePayloadLayout::BinnedRaw16Type6 { row_stride } => backend
-                .decode_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_with_vignette(
-                    frame.data.as_slice(),
-                    facts.geometry.extraction(),
-                    row_stride,
-                    None,
-                    |device, queue, encoder, decoded| {
-                        encode_preview_stage(
-                            preview,
-                            device,
-                            queue,
-                            encoder,
-                            decoded.buffer,
-                            decoded.byte_len,
-                            preview_config,
-                        )
-                    },
-                )?,
+        );
+        let gain_map;
+        let correction = if self.config.vignette == DisplayCliVignette::WithCorrection {
+            let (uploaded, params) = self.ensure_uploaded_gain_map(facts)?;
+            gain_map = uploaded;
+            Some(OptionalGpuVignetteCorrection {
+                corrector: self
+                    .vignette_corrector
+                    .as_mut()
+                    .context("display vignette corrector missing")?,
+                uploaded_gain_map: &gain_map,
+                params,
+            })
+        } else {
+            None
         };
-        let _ = output.stage.encoded.info;
-        Ok(())
-    }
-
-    fn render_gpu_frame_with_vignette(
-        &mut self,
-        facts: &DisplayFrameFacts,
-        frame: &PayloadFrame,
-    ) -> Result<()> {
-        let (uploaded_gain_map, params) = self.ensure_uploaded_gain_map(facts)?;
-        let corrector = self
-            .vignette_corrector
-            .as_mut()
-            .context("display vignette corrector missing")?;
-        let correction = Some(OptionalGpuVignetteCorrection {
-            corrector,
-            uploaded_gain_map: &uploaded_gain_map,
-            params,
-        });
-        let decode_output = match facts.payload_layout {
+        let preview = &mut self.preview_renderer;
+        let encode = |device: &wgpu::Device,
+                      queue: &wgpu::Queue,
+                      encoder: &mut wgpu::CommandEncoder,
+                      decoded: GpuDecodedPackedU16BufferView<'_>| {
+            encode_preview_stage(
+                preview,
+                device,
+                queue,
+                encoder,
+                decoded.buffer,
+                decoded.byte_len,
+                preview_config,
+            )
+        };
+        match facts.payload_layout {
             FramePayloadLayout::CompressedRawcodecType7 => self
                 .backend
                 .decode_raw_payload_packed_u16_gpu_stage_no_readback_with_vignette(
                     frame.data.as_slice(),
                     facts.geometry.extraction(),
                     correction,
-                    |_device, _queue, _encoder, decoded| {
-                        Ok(DecodedDisplayStage {
-                            buffer: decoded.buffer.clone(),
-                            byte_len: decoded.byte_len,
-                        })
-                    },
+                    encode,
                 )?,
-            FramePayloadLayout::BinnedRaw16Type6 { row_stride } => self
+            FramePayloadLayout::Raw16Type6(type6) => self
                 .backend
                 .decode_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_with_vignette(
                     frame.data.as_slice(),
                     facts.geometry.extraction(),
-                    row_stride,
+                    type6,
                     correction,
-                    |_device, _queue, _encoder, decoded| {
-                        Ok(DecodedDisplayStage {
-                            buffer: decoded.buffer.clone(),
-                            byte_len: decoded.byte_len,
-                        })
-                    },
+                    encode,
                 )?,
         };
-        self.render_corrected_frame(facts, &decode_output.stage)
-    }
-
-    // Both RAW backends feed the same corrected camera-domain buffer and the
-    // same histogram/tone/preview path. CPU RAW decoding still uses GPU spatial
-    // correction after its existing upload; it does not run a scalar corrector.
-    fn render_corrected_frame(
-        &mut self,
-        facts: &DisplayFrameFacts,
-        decoded: &DecodedDisplayStage,
-    ) -> Result<()> {
-        let tone_policy =
-            DisplayPreviewTonePolicy::for_vignette(DisplayCliVignette::WithCorrection);
-        let render_params = facts.p999_histogram_params(DisplayCliVignette::WithCorrection)?;
-        let display_histogram = self
-            .display_histogram
-            .as_mut()
-            .context("display p999 histogram missing")?;
-        let histogram = display_histogram
-            .compute_p999_luminance_histogram(GpuP999HistogramInput {
-                device: self.backend.device(),
-                queue: self.backend.queue(),
-                input_buffer: &decoded.buffer,
-                input_buffer_bytes: decoded.byte_len,
-                params: render_params,
-                config: tone_policy.histogram_config,
-                extra_scale: tone_policy.histogram_extra_scale,
-            })
-            .map_err(|error| anyhow!("failed to compute display p999 histogram: {error}"))?;
-        let preview_config = facts.preview_config(
-            DisplayCliVignette::WithCorrection,
-            self.preview_resolution_mode
-                .preview_scale_mode(facts.dimensions),
-        )?;
-        let preview_rgb_sink_policy = tone_policy
-            .preview_adjustments(Some(histogram))
-            .preview_rgb_sink_policy();
-        let mut encoder =
-            self.backend
-                .device()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("mcraw4vulkan display with-vignette preview encoder"),
-                });
-        let encoded = self
-            .preview_renderer
-            .encode_render_to_texture_with_rgb_sink_policy(
-                self.backend.device(),
-                self.backend.queue(),
-                &mut encoder,
-                &decoded.buffer,
-                decoded.byte_len,
-                preview_config,
-                preview_rgb_sink_policy,
-            )
-            .map_err(|error| anyhow!("failed to encode display preview texture: {error}"))?;
-        self.backend.queue().submit([encoder.finish()]);
-        self.backend.device().poll(wgpu::Maintain::Wait);
-        let _ = encoded.info;
         Ok(())
     }
 
@@ -1383,14 +1179,14 @@ impl DisplayWindowState {
             .context("CPU display upload buffer missing")?;
         let buffer = uploader.ensure(self.backend.device(), byte_len).clone();
         self.backend.queue().write_buffer(&buffer, 0, &bytes);
-        if self.config.vignette == DisplayCliVignette::WithCorrection {
+        let mut encoder =
+            self.backend
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("mcraw4vulkan display CPU preview encoder"),
+                });
+        let preview_input = if self.config.vignette == DisplayCliVignette::WithCorrection {
             let (uploaded_gain_map, params) = self.ensure_uploaded_gain_map(facts)?;
-            let mut encoder =
-                self.backend
-                    .device()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("mcraw4vulkan CPU RAW GPU vignette encoder"),
-                    });
             let corrected = self
                 .vignette_corrector
                 .as_mut()
@@ -1404,30 +1200,22 @@ impl DisplayWindowState {
                     uploaded_gain_map: &uploaded_gain_map,
                     params,
                 })?;
-            let decoded = DecodedDisplayStage {
-                buffer: corrected.output.buffer().clone(),
-                byte_len,
-            };
-            self.backend.queue().submit([encoder.finish()]);
-            return self.render_corrected_frame(facts, &decoded);
-        }
-        let mut encoder =
-            self.backend
-                .device()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("mcraw4vulkan display CPU preview encoder"),
-                });
-        self.preview_renderer.encode_render_to_texture(
+            corrected.output.buffer().clone()
+        } else {
+            buffer
+        };
+        encode_preview_stage(
+            &mut self.preview_renderer,
             self.backend.device(),
             self.backend.queue(),
             &mut encoder,
-            &buffer,
+            &preview_input,
             byte_len,
             facts.preview_config(
-                DisplayCliVignette::NoCorrection,
+                self.config.vignette,
                 self.preview_resolution_mode
                     .preview_scale_mode(facts.dimensions),
-            )?,
+            ),
         )?;
         self.backend.queue().submit([encoder.finish()]);
         self.backend.device().poll(wgpu::Maintain::Wait);
@@ -1791,13 +1579,38 @@ impl DisplayWindowSource {
         }
     }
 
-    fn frame_facts(&self, frame_number: FrameNumber) -> Result<DisplayFrameFacts> {
+    fn frame_facts(
+        &self,
+        frame_number: FrameNumber,
+        vignette: DisplayCliVignette,
+        profile: Option<&CustomVignetteProfile>,
+    ) -> Result<DisplayFrameFacts> {
         let frame_metadata = self
             .container
             .frame_metadata(frame_number)
             .with_context(|| format!("reading metadata for frame {:?}", frame_number))?;
-        let container_metadata = self.container.container_metadata();
-        let geometry = self.container.resolved_frame_geometry(frame_number)?;
+        DisplayFrameFacts::from_metadata(
+            frame_number,
+            self.container.container_metadata(),
+            self.container.container_metadata_json(),
+            frame_metadata,
+            self.container.resolved_frame_geometry(frame_number)?,
+            vignette,
+            profile,
+        )
+    }
+}
+
+impl DisplayFrameFacts {
+    pub(crate) fn from_metadata(
+        frame_number: FrameNumber,
+        container_metadata: &ContainerMetadata,
+        container_json: &str,
+        frame_metadata: &FrameMetadata,
+        geometry: mcraw4vulkan_core::ResolvedFrameGeometry,
+        vignette: DisplayCliVignette,
+        profile: Option<&CustomVignetteProfile>,
+    ) -> Result<Self> {
         let dimensions = geometry.effective;
         let bayer_pattern = bayer_pattern_from_sensor(&container_metadata.sensor_arrangement)
             .context("unsupported Bayer arrangement for display")?;
@@ -1805,43 +1618,27 @@ impl DisplayWindowSource {
             frame_black_level(frame_metadata, container_metadata).context("missing black level")?;
         let white_level =
             frame_white_level(frame_metadata, container_metadata).context("missing white level")?;
-        let source_bits = source_bits_from_white_level(white_level);
-        let effective = container_metadata.with_frame_color(frame_metadata);
-        let color_metadata = color_metadata_from_container(&effective);
-        let adapted_color = if effective.forward_matrix1.is_none()
-            && effective.forward_matrix2.is_none()
-            && (effective.color_matrix1.is_some() || effective.color_matrix2.is_some())
-        {
-            use crate::strict_motioncam_color::{
-                ClipSourceSha256, StrictMotionCamForwardMatrixColorV2,
-                StrictMotionCamFrameColorInput,
-            };
-            use mcraw4vulkan_mcrawcontainer::{RawCamera2FrameColor, StrictColorProfileProvenance};
-            let provenance = StrictColorProfileProvenance::from_source_sha256(
-                ClipSourceSha256::deferred_stream_identity().bytes(),
-            );
-            let resolver = StrictMotionCamForwardMatrixColorV2::new()?;
-            let profile = resolver
-                .parse_supported_profile(self.container.container_metadata_json(), provenance)?;
-            let profile = resolver.effective_profile(&profile, &frame_metadata.color_overrides)?;
-            let input = StrictMotionCamFrameColorInput::from_raw(RawCamera2FrameColor {
-                source_frame_index: u64::from(frame_number.0),
-                as_shot_neutral: frame_metadata.as_shot_neutral,
-                provenance,
-            });
-            Some(GpuRenderColorParams::from_camera_to_xyz_d50(
-                resolver.resolve(&profile, &input)?.t50(),
-            )?)
-        } else {
-            if effective.forward_matrix1.is_some() != effective.forward_matrix2.is_some()
-                && effective.color_matrix1.is_some()
-                && effective.color_matrix2.is_some()
-            {
-                bail!("incomplete ForwardMatrix calibration set");
-            }
-            None
-        };
+        let sdr_color = frame_sdr_color(
+            frame_number,
+            container_metadata,
+            container_json,
+            frame_metadata,
+        )?;
         let payload_layout = frame_metadata.payload_layout()?;
+        let shading_map = match (vignette, profile) {
+            (DisplayCliVignette::NoCorrection, _) => None,
+            (_, Some(profile)) => {
+                profile.validate_geometry(frame_metadata, bayer_pattern, geometry)?;
+                Some(DisplayShadingMap::Custom(profile.clone()))
+            }
+            (_, None) => {
+                let embedded = frame_metadata
+                    .embedded_lens_shading_map()
+                    .map_err(|reason| anyhow::anyhow!("{reason}"))?
+                    .context("frame metadata is missing lensShadingMap")?;
+                Some(DisplayShadingMap::Embedded(embedded.clone()))
+            }
+        };
         Ok(DisplayFrameFacts {
             geometry,
             dimensions,
@@ -1849,36 +1646,93 @@ impl DisplayWindowSource {
             bayer_pattern,
             black_level,
             white_level,
-            source_bits,
-            lens_shading_map: frame_metadata.lens_shading_map.clone(),
-            as_shot_neutral: frame_metadata.as_shot_neutral,
-            color_metadata,
-            adapted_color,
+            shading_map,
+            sdr_color,
         })
     }
 }
 
-struct DisplayFrameFacts {
+enum DisplayShadingMap {
+    Embedded(LensShadingMap),
+    Custom(CustomVignetteProfile),
+}
+
+pub(crate) struct DisplayFrameFacts {
     geometry: mcraw4vulkan_core::ResolvedFrameGeometry,
-    dimensions: FrameDimensions,
-    payload_layout: FramePayloadLayout,
-    bayer_pattern: BayerPattern,
-    black_level: [f32; 4],
-    white_level: f32,
-    source_bits: u16,
-    lens_shading_map: Option<LensShadingMap>,
-    as_shot_neutral: Option<[f64; 3]>,
-    color_metadata: GpuRenderColorMetadata,
-    adapted_color: Option<GpuRenderColorParams>,
+    pub(crate) dimensions: FrameDimensions,
+    pub(crate) payload_layout: FramePayloadLayout,
+    pub(crate) bayer_pattern: BayerPattern,
+    pub(crate) black_level: [f32; 4],
+    pub(crate) white_level: f32,
+    shading_map: Option<DisplayShadingMap>,
+    pub(crate) sdr_color: GpuRenderColorParams,
+}
+
+pub(crate) fn frame_sdr_color(
+    frame_number: FrameNumber,
+    container_metadata: &ContainerMetadata,
+    container_json: &str,
+    frame_metadata: &FrameMetadata,
+) -> Result<GpuRenderColorParams> {
+    let effective = container_metadata.with_frame_color(frame_metadata);
+    if effective.forward_matrix1.is_none()
+        && effective.forward_matrix2.is_none()
+        && (effective.color_matrix1.is_some() || effective.color_matrix2.is_some())
+    {
+        use crate::strict_motioncam_color::{
+            ClipSourceSha256, StrictMotionCamForwardMatrixColorV2, StrictMotionCamFrameColorInput,
+        };
+        use mcraw4vulkan_mcrawcontainer::{RawCamera2FrameColor, StrictColorProfileProvenance};
+        let provenance = StrictColorProfileProvenance::from_source_sha256(
+            ClipSourceSha256::deferred_stream_identity().bytes(),
+        );
+        let resolver = StrictMotionCamForwardMatrixColorV2::new()?;
+        let profile = resolver.parse_supported_profile(container_json, provenance)?;
+        let profile = resolver.effective_profile(&profile, &frame_metadata.color_overrides)?;
+        let input = StrictMotionCamFrameColorInput::from_raw(RawCamera2FrameColor {
+            source_frame_index: u64::from(frame_number.0),
+            as_shot_neutral: frame_metadata.as_shot_neutral,
+            provenance,
+        });
+        let mut color = GpuRenderColorParams::from_camera_to_xyz_d50(
+            resolver.resolve(&profile, &input)?.t50(),
+        )?;
+        // T50 already includes white adaptation. Factor its matrix columns
+        // so the SDR cap acts on white-balanced camera channels.
+        let gains =
+            mcraw4vulkan_render::white_balance_from_as_shot_neutral(frame_metadata.as_shot_neutral);
+        for row in color.camera_to_srgb.chunks_exact_mut(3) {
+            for channel in 0..3 {
+                row[channel] *= color.white_balance_rgb[channel] / gains[channel];
+            }
+        }
+        color.white_balance_rgb = gains;
+        return Ok(color);
+    }
+    if effective.forward_matrix1.is_some() != effective.forward_matrix2.is_some()
+        && effective.color_matrix1.is_some()
+        && effective.color_matrix2.is_some()
+    {
+        bail!("incomplete ForwardMatrix calibration set");
+    }
+    GpuRenderColorParams::from_metadata(
+        GpuRenderColorMode::MetadataSrgb,
+        frame_metadata.as_shot_neutral,
+        color_metadata_from_container(&effective),
+    )
+    .context("failed to build display preview color params")
 }
 
 impl DisplayFrameFacts {
     fn fixed_facts_enabled(&self) -> Result<FixedPointVignetteInputFacts<'_>> {
-        let lens_shading_map = self
-            .lens_shading_map
+        let shading_map = self
+            .shading_map
             .as_ref()
-            .context("frame metadata is missing lensShadingMap")?;
-        let fixed_map = PreparedFixedLensShadingMap::from_typed_map(lens_shading_map)?;
+            .context("display correction is disabled")?;
+        let fixed_map = match shading_map {
+            DisplayShadingMap::Embedded(map) => PreparedFixedLensShadingMap::from_typed_map(map)?,
+            DisplayShadingMap::Custom(profile) => profile.prepared(),
+        };
         let input_facts = VignetteCorrectionInputFacts::new(
             VignetteCorrectionMode::Enabled,
             VignetteCoordinateMapping::VisibleFrame,
@@ -1887,89 +1741,51 @@ impl DisplayFrameFacts {
             None,
             self.black_level,
             self.white_level as u16,
+        )?;
+        let facts = FixedPointVignetteInputFacts::from_input_facts_with_fixed_map(
+            &input_facts,
+            Some(fixed_map),
         )?
-        .with_resolved_geometry(self.geometry)?;
-        FixedPointVignetteInputFacts::from_input_facts_with_fixed_map(&input_facts, Some(fixed_map))
-            .context("failed to build fixed-point vignette input facts")
+        .with_resolved_geometry(self.geometry)
+        .context("failed to build fixed-point vignette input facts")?;
+        if let DisplayShadingMap::Custom(profile) = shading_map {
+            profile.validate_coefficients(&facts)?;
+        }
+        Ok(facts)
     }
 
     fn preview_config(
         &self,
         vignette: DisplayCliVignette,
         scale_mode: PreviewScaleMode,
-    ) -> Result<PreviewRenderConfig> {
-        let vignette_applied = vignette == DisplayCliVignette::WithCorrection;
-        let color = self
-            .adapted_color
-            .map_or_else(
-                || {
-                    GpuRenderColorParams::from_metadata(
-                        GpuRenderColorMode::MetadataSrgb,
-                        self.as_shot_neutral,
-                        self.color_metadata,
-                    )
-                },
-                Ok,
-            )
-            .map_err(|error| anyhow!("failed to build display preview color params: {error}"))?;
-        Ok(PreviewRenderConfig {
+    ) -> PreviewRenderConfig {
+        let (black_level, sample_domain) = match vignette {
+            DisplayCliVignette::NoCorrection => {
+                (self.black_level, RenderSampleDomain::raw(self.white_level))
+            }
+            DisplayCliVignette::WithCorrection => {
+                ([0.0; 4], corrected_preview_domain(self.white_level as u16))
+            }
+        };
+        PreviewRenderConfig {
             dimensions: self.dimensions,
             bayer_pattern: self.bayer_pattern,
-            source_bits: self.source_bits,
-            black_level: if vignette_applied {
-                [0.0; 4]
-            } else {
-                self.black_level
-            },
-            white_level: self.white_level,
-            sample_domain: if vignette_applied {
-                RenderSampleDomain::motioncam_compatible_pixel_v1(self.white_level)
-            } else {
-                RenderSampleDomain::raw(self.white_level)
-            },
-            color,
+            black_level,
+            sample_domain,
+            color: self.sdr_color,
             texture_format: PreviewTextureFormat::default(),
             transfer_mode: PreviewTransferMode::default(),
             scale_mode,
-        })
+        }
     }
+}
 
-    fn p999_histogram_params(
-        &self,
-        vignette: DisplayCliVignette,
-    ) -> Result<GpuP999HistogramParams> {
-        let vignette_applied = vignette == DisplayCliVignette::WithCorrection;
-        let color = self
-            .adapted_color
-            .map_or_else(
-                || {
-                    GpuRenderColorParams::from_metadata(
-                        GpuRenderColorMode::MetadataSrgb,
-                        self.as_shot_neutral,
-                        self.color_metadata,
-                    )
-                },
-                Ok,
-            )
-            .map_err(|error| anyhow!("failed to build display p999 color params: {error}"))?;
-        Ok(GpuP999HistogramParams {
-            dimensions: self.dimensions,
-            bayer_pattern: self.bayer_pattern,
-            source_bits: self.source_bits,
-            black_level: if vignette_applied {
-                [0.0; 4]
-            } else {
-                self.black_level
-            },
-            white_level: self.white_level,
-            sample_limit: if vignette_applied {
-                mcraw4vulkan_render::motioncam_pixel_v1_display_sample_limit(self.white_level)
-            } else {
-                self.white_level
-            },
-            color,
-        })
-    }
+// The packed corrector has already removed black and scaled to its corrected
+// white tag. Its higher storage ceiling preserves spatial-gain headroom.
+pub(crate) fn corrected_preview_domain(source_white: u16) -> RenderSampleDomain {
+    let white = mcraw4vulkan_vignette::corrected_white_tag_for_source_white(source_white);
+    let limit = mcraw4vulkan_vignette::sample_limit_for_corrected_white_tag(white);
+    RenderSampleDomain::corrected(f32::from(white), f32::from(limit))
 }
 
 fn bayer_pattern_from_sensor(sensor: &SensorArrangement) -> Option<BayerPattern> {
@@ -2010,12 +1826,6 @@ fn frame_white_level(
                 .as_ref()
                 .map(|level| level.values[0] as f32)
         })
-}
-
-fn source_bits_from_white_level(white_level: f32) -> u16 {
-    let white = white_level.round().clamp(1.0, f32::from(u16::MAX)) as u16;
-    let levels = u32::from(white).saturating_add(1).max(2);
-    (u32::BITS - (levels - 1).leading_zeros()) as u16
 }
 
 fn color_metadata_from_container(metadata: &ContainerMetadata) -> GpuRenderColorMetadata {

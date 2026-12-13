@@ -10,11 +10,6 @@ use jiff::tz::TimeZone;
 //
 //   YYMMDD_HHMMSS_...
 //
-// For example:
-//
-//   260509_213010_VIDEO_25mm.mcraw
-//   -> 2026-05-09 21:30:10 local capture time
-//
 // The project treats that local filename timestamp as authoritative. We do not
 // try to infer where the recording happened. For filesystem APIs, we convert the
 // local civil timestamp using the system timezone so each OS receives a normal
@@ -41,11 +36,7 @@ pub fn virtual_timestamp_for_input_path(input_path: &Path) -> VirtualTimestamp {
 
 // Parse a MotionCam filename stem prefix as local capture time.
 //
-// The parser only requires the initial YYMMDD_HHMMSS prefix. Extra filename
-// details after the prefix are ignored:
-//
-//   260509_213010_VIDEO_25mm
-//   260509_213010_anything_else
+// The parser reads the initial YYMMDD_HHMMSS prefix and ignores the suffix.
 //
 // The year is interpreted as 2000 + YY because MotionCam capture filenames are
 // modern camera/video filenames, not historical archive dates.

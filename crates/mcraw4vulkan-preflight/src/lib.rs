@@ -37,16 +37,6 @@ impl PreflightOptions {
             include_launching_line: true,
         }
     }
-
-    pub fn cli_informational_policy() -> Self {
-        Self {
-            require_mount_backend: false,
-            require_vulkan: false,
-            probe_gpu_model: true,
-            probe_vulkan: true,
-            include_launching_line: true,
-        }
-    }
 }
 
 impl Default for PreflightOptions {

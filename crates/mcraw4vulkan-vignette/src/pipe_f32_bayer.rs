@@ -59,6 +59,7 @@ pub enum PipeF32BayerNumericDomain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PipeF32BayerCorrectionFingerprint {
     pub geometry: [u32; 6],
+    pub source_spacing: [u32; 2],
     pub layout_identity: [u32; 4],
     pub spatial: Option<CompactSpatialMapFingerprint>,
     pub conversion: GainConversionFingerprint,
@@ -69,10 +70,6 @@ pub struct PipeF32BayerCorrectionFingerprint {
 
 impl PipeF32BayerCorrectionFingerprint {
     /// Stable, versioned bytes for correction-context identity and digests.
-    ///
-    /// The record is deliberately owned by the typed fingerprint so public
-    /// orchestration and private diagnostics cannot drift into different
-    /// serializations of the same correction facts.
     pub fn record_bytes(self) -> Vec<u8> {
         const PREFIX: &[u8; 36] = b"PipeF32BayerCorrectionFingerprintV2\0";
 
@@ -105,6 +102,12 @@ impl PipeF32BayerCorrectionFingerprint {
         record[86..88].copy_from_slice(&self.corrected_white.to_le_bytes());
         for (index, word) in self.geometry.into_iter().enumerate() {
             record[88 + index * 4..92 + index * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        if self.source_spacing != [1, 1] {
+            record.extend_from_slice(b"SensorSpacing\0");
+            for word in self.source_spacing {
+                record.extend_from_slice(&word.to_le_bytes());
+            }
         }
         if self.layout_identity != [0; 4] {
             record.extend_from_slice(b"LayoutGuessV1\0");
@@ -148,6 +151,7 @@ impl PipeF32BayerCorrectionFingerprint {
         };
         Ok(Self {
             layout_identity: facts.layout_identity,
+            source_spacing: facts.source_spacing,
             geometry: [
                 facts.frame_dimensions.width,
                 facts.frame_dimensions.height,
@@ -794,6 +798,7 @@ impl PipeF32DispatchContract {
         words[23] = facts.normalization_dimensions.width;
         words[24] = facts.normalization_dimensions.height;
         words[25..27].copy_from_slice(&facts.source_origin);
+        words[27..29].copy_from_slice(&facts.source_spacing);
 
         Ok(Self {
             pixel_count,

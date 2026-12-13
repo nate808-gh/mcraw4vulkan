@@ -431,10 +431,6 @@ impl SharedRootVirtualFileSystem {
         }
     }
 
-    pub(crate) fn from_registry(registry: MountedClipRegistry) -> Self {
-        Self { registry }
-    }
-
     pub(crate) fn registry(&self) -> &MountedClipRegistry {
         &self.registry
     }

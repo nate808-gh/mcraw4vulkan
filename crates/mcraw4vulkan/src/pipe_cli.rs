@@ -28,8 +28,9 @@ use mcraw4vulkan_mcrawcontainer::{
 };
 use mcraw4vulkan_render::DIRECT_YUV12_STATUS_BYTE_LEN;
 use mcraw4vulkan_vignette::{
-    FixedPointVignetteInputFacts, PipeF32BayerCorrectionFingerprint, PipeF32BayerCorrectionMode,
-    PipeF32BayerNumericDomain, motioncam_pipe_f32_bayer_facts,
+    CustomVignetteProfile, FixedPointVignetteInputFacts, PipeF32BayerCorrectionFingerprint,
+    PipeF32BayerCorrectionMode, PipeF32BayerNumericDomain,
+    motioncam_pipe_f32_bayer_facts_with_profile,
 };
 use serde_json::{Value, json};
 
@@ -51,6 +52,84 @@ use crate::strict_motioncam_color::{
 
 const PIPE_GPU_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 static PIPE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+pub(crate) const MANAGED_SIDECARS_ENV: &str = "MCRAW4VULKAN_MANAGED_SIDECARS";
+#[cfg(target_os = "macos")]
+const MANAGED_SIDECARS_MODE: &str = "movie-direct-exclusive-v1";
+
+/// Only the movie owner calls this after verifying direct-exclusive publication.
+/// The bounded regular-file stdin handoff binds this mode to one source and job.
+#[cfg(target_os = "macos")]
+pub(crate) fn configure_managed_sidecars(
+    command: &mut std::process::Command,
+    source: &Path,
+    directory: &Path,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut handoff = tempfile::tempfile_in(directory)?;
+    serde_json::to_writer(
+        &mut handoff,
+        &(
+            MANAGED_SIDECARS_MODE,
+            source.canonicalize()?,
+            directory.canonicalize()?,
+        ),
+    )?;
+    handoff.seek(SeekFrom::Start(0))?;
+    command
+        .env(MANAGED_SIDECARS_ENV, MANAGED_SIDECARS_MODE)
+        .stdin(std::process::Stdio::from(handoff));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn managed_sidecars(config: &PipeCliRunConfig, layout: &PipeOutputLayout) -> Result<bool> {
+    use std::os::fd::AsFd;
+
+    let Some(mode) = env::var_os(MANAGED_SIDECARS_ENV) else {
+        return Ok(false);
+    };
+    if mode != MANAGED_SIDECARS_MODE {
+        bail!("invalid managed PIPE sidecar mode");
+    }
+    // Reject terminal/pipe input before reading: an inherited environment value
+    // alone must neither enable this mode nor block waiting for arbitrary stdin.
+    let handoff = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    validate_managed_sidecars(config, layout, handoff, &env::current_dir()?)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_managed_sidecars(
+    config: &PipeCliRunConfig,
+    layout: &PipeOutputLayout,
+    handoff: File,
+    cwd: &Path,
+) -> Result<()> {
+    use std::io::Read;
+
+    let metadata = handoff.metadata()?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 {
+        bail!("managed PIPE sidecars require a bounded regular-file handoff");
+    }
+    let request: (String, PathBuf, PathBuf) = serde_json::from_reader(handoff.take(16 * 1024 + 1))
+        .context("invalid managed PIPE sidecar handoff")?;
+    let directory = cwd.canonicalize()?;
+    if request.0 != MANAGED_SIDECARS_MODE
+        || request.1 != config.input_path.canonicalize()?
+        || request.2 != directory
+        || config.output != PipeCliOutput::Stdout
+        || layout.mode != PipeOutputMode::Stdout
+        || layout.raw_output_path.is_some()
+        || layout.audio_sidecar_path.parent() != Some(directory.as_path())
+        || layout.metadata_sidecar_path.parent() != Some(directory.as_path())
+    {
+        bail!("managed PIPE sidecar handoff does not match this movie job");
+    }
+    Ok(())
+}
 
 fn pipe_gpu_required_limits(dimensions: FrameDimensions) -> Result<GpuDecodeRequiredLimits> {
     if dimensions.width == 0 || dimensions.height == 0 {
@@ -99,6 +178,7 @@ pub(crate) enum PipeCliOutput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PipeCliRunConfig {
+    pub(crate) custom_vignette_map: Option<PathBuf>,
     pub(crate) input_path: PathBuf,
     pub(crate) backend: PipeCliBackend,
     pub(crate) vignette: PipeCliVignette,
@@ -167,6 +247,7 @@ struct PipeRenderedVideo {
 
 #[derive(Debug)]
 pub(crate) struct PipeFramePreflight {
+    custom_vignette: Option<CustomVignetteProfile>,
     pub(crate) clip_info: McrawClipInfo,
     pub(crate) dimensions: FrameDimensions,
     pub(crate) geometry: mcraw4vulkan_core::ResolvedFrameGeometry,
@@ -468,6 +549,13 @@ struct PipeCliCompletion {
 }
 
 impl PipeCliRunConfig {
+    fn admit_custom_vignette(&self) -> Result<Option<CustomVignetteProfile>> {
+        Ok(CustomVignetteProfile::admit(
+            self.vignette == PipeCliVignette::WithCorrection,
+            self.custom_vignette_map.as_deref(),
+        )?)
+    }
+
     pub fn correction_mode(&self) -> PipeF32BayerCorrectionMode {
         match self.vignette {
             PipeCliVignette::NoCorrection => PipeF32BayerCorrectionMode::IdentitySpatialGain,
@@ -567,6 +655,10 @@ pub(crate) fn run_pipe_cli(config: PipeCliRunConfig) -> Result<()> {
     config.validate_before_open()?;
     let layout = config.output_layout()?;
     ensure_output_is_not_input(&config.input_path, &layout)?;
+    #[cfg(target_os = "macos")]
+    let managed_sidecars = managed_sidecars(&config, &layout)?;
+    #[cfg(not(target_os = "macos"))]
+    let managed_sidecars = false;
 
     // Reuse the indexed, audio-aware lazy-frame container: it validates the
     // compact container/index and frame zero now, then parses later typed
@@ -586,6 +678,7 @@ pub(crate) fn run_pipe_cli(config: PipeCliRunConfig) -> Result<()> {
         config.backend,
         &container,
         selected_frame_count,
+        config.admit_custom_vignette()?,
     )?;
     if let Some(message) = preflight.geometry.recovery_message() {
         eprintln!("{message}");
@@ -600,6 +693,7 @@ pub(crate) fn run_pipe_cli(config: PipeCliRunConfig) -> Result<()> {
         &layout,
         &temps,
         source_hash_worker,
+        managed_sidecars,
     );
     let cleanup_result = cleanup_temp_paths(&temps);
     match (run_result, cleanup_result) {
@@ -612,6 +706,7 @@ pub(crate) fn run_pipe_cli(config: PipeCliRunConfig) -> Result<()> {
             "{error:#}; additionally failed to clean owned PIPE temporary directory {}: {cleanup_error:#}",
             temps.owned_dir.display(),
         )),
+        (Ok(_), Err(cleanup_error)) if managed_sidecars => Err(cleanup_error),
         (Ok(completion), Err(cleanup_error)) => {
             let rollback_result = rollback_published_outputs(&completion.published);
             match rollback_result {
@@ -637,6 +732,7 @@ fn run_pipe_cli_inner(
     layout: &PipeOutputLayout,
     temps: &PipeTempPaths,
     source_hash_worker: PipeSourceHashWorker,
+    managed_sidecars: bool,
 ) -> Result<PipeCliCompletion> {
     let rendered = match layout.mode {
         PipeOutputMode::File => {
@@ -694,10 +790,14 @@ fn run_pipe_cli_inner(
     // an audio failure here still prevents every success-sidecar publication.
     let mut prepared_audio = prepare_pipe_audio(&config.input_path, container)?;
     let audio_summary = if let Some(prepared_audio) = prepared_audio.as_mut() {
-        let audio_part_path = temps
-            .audio_part_path
-            .as_ref()
-            .context("audio part path missing")?;
+        let audio_part_path = if managed_sidecars {
+            &layout.audio_sidecar_path
+        } else {
+            temps
+                .audio_part_path
+                .as_ref()
+                .context("audio part path missing")?
+        };
         Some(write_audio_sidecar_part(prepared_audio, audio_part_path)?)
     } else {
         None
@@ -739,7 +839,25 @@ fn run_pipe_cli_inner(
         true,
     )?;
     validate_pipe_sidecar_v4(&sidecar).context("generated PIPE sidecar v4 failed validation")?;
-    write_metadata_sidecar_part(&temps.metadata_part_path, &sidecar)?;
+    write_metadata_sidecar_part(
+        if managed_sidecars {
+            &layout.metadata_sidecar_path
+        } else {
+            &temps.metadata_part_path
+        },
+        &sidecar,
+    )?;
+
+    // These exclusively created sidecars are inside the parent's owned movie
+    // job. It consumes them only after successful producer exit and owns their
+    // cleanup on every outcome. Standalone PIPE retains its staged publisher.
+    if managed_sidecars {
+        return Ok(PipeCliCompletion {
+            video,
+            audio_present: audio_summary.is_some(),
+            published: Vec::new(),
+        });
+    }
 
     let mut published = Vec::<PublishedPipeOutput>::new();
     let publish_result = (|| -> Result<()> {
@@ -856,6 +974,12 @@ impl PublishedPipeOutput {
                 });
             }
         };
+        if !metadata.file_type().is_file() {
+            bail!(
+                "refusing to remove non-regular PIPE output {} during rollback",
+                self.path.display(),
+            );
+        }
         #[cfg(unix)]
         if metadata.dev() != self.device || metadata.ino() != self.inode {
             bail!(
@@ -873,6 +997,7 @@ pub(crate) fn preflight_pipe_frames(
     backend: PipeCliBackend,
     container: &McrawContainer,
     selected_frame_count: usize,
+    custom_vignette: Option<CustomVignetteProfile>,
 ) -> Result<PipeFramePreflight> {
     let started = Instant::now();
     let clip_info = container.clip_info().clone();
@@ -915,6 +1040,9 @@ pub(crate) fn preflight_pipe_frames(
         .frame_metadata(FrameNumber(0))
         .context("failed to read first frame metadata")?;
     let geometry = container.resolved_frame_geometry(FrameNumber(0))?;
+    if let Some(profile) = &custom_vignette {
+        profile.validate_geometry(first_metadata, bayer, geometry)?;
+    }
     let dimensions = geometry.effective;
     validate_pipe_output_dimensions(dimensions)?;
     let first_layout = first_metadata
@@ -962,6 +1090,7 @@ pub(crate) fn preflight_pipe_frames(
         .context("failed to derive established bounded PIPE cadence")?;
 
     Ok(PipeFramePreflight {
+        custom_vignette,
         clip_info,
         dimensions,
         geometry,
@@ -982,7 +1111,7 @@ pub(crate) fn preflight_pipe_frames(
 fn resolve_pipe_frame_context<'a>(
     resolver: &StrictMotionCamForwardMatrixColorV2,
     container: &McrawContainer,
-    preflight: &PipeFramePreflight,
+    preflight: &'a PipeFramePreflight,
     metadata: &'a FrameMetadata,
     number: FrameNumber,
     selected_backend: PipeCliBackend,
@@ -1004,14 +1133,15 @@ fn resolve_pipe_frame_context<'a>(
     if selected_backend == PipeCliBackend::Gpu && !layout.supports_native_gpu_decode() {
         bail!("PIPE GPU route does not support payload layout at logical frame {index}");
     }
-    let correction = motioncam_pipe_f32_bayer_facts(
+    let correction = motioncam_pipe_f32_bayer_facts_with_profile(
         container.container_metadata(),
         metadata,
         preflight.bayer,
         correction_mode,
+        container.resolved_frame_geometry(number)?,
+        preflight.custom_vignette.as_ref(),
     )
-    .with_context(|| format!("PIPE correction validation failed at logical frame {index}"))?
-    .with_resolved_geometry(container.resolved_frame_geometry(number)?)?;
+    .with_context(|| format!("PIPE correction validation failed at logical frame {index}"))?;
     let correction_fingerprint =
         PipeF32BayerCorrectionFingerprint::from_fixed_facts(&correction, correction_mode)
             .with_context(|| format!("PIPE correction identity failed at logical frame {index}"))?;
@@ -1520,7 +1650,7 @@ fn create_temp_paths_for_layout(
         raw_part_path: layout
             .raw_output_path
             .as_deref()
-            .map(&temp_member)
+            .map(temp_member)
             .transpose()?,
         audio_part_path: audio_present
             .then(|| temp_member(&layout.audio_sidecar_path))
@@ -1556,43 +1686,22 @@ fn cleanup_temp_paths(temps: &PipeTempPaths) -> Result<()> {
 }
 
 fn publish_temp_no_replace(temp_path: &Path, final_path: &Path) -> Result<PublishedPipeOutput> {
-    fs::hard_link(temp_path, final_path).with_context(|| {
-        format!(
-            "refusing to replace PIPE output {} while publishing {}",
-            final_path.display(),
-            temp_path.display(),
-        )
-    })?;
-    let published = match PublishedPipeOutput::capture(final_path) {
-        Ok(published) => published,
-        Err(error) => {
-            return match fs::remove_file(final_path) {
-                Ok(()) => {
-                    Err(error).context("published PIPE link rolled back after inspection failure")
-                }
-                Err(rollback_error) => Err(anyhow!(
-                    "{error:#}; additionally failed to roll back unverified published PIPE output {}: {rollback_error}",
-                    final_path.display(),
-                )),
-            };
-        }
-    };
-    if let Err(error) = fs::remove_file(temp_path) {
-        let rollback = published.rollback();
-        return match rollback {
-            Ok(()) => Err(error).with_context(|| {
-                format!(
-                    "published {} but failed to remove temporary link; final link rolled back",
-                    final_path.display(),
-                )
-            }),
-            Err(rollback_error) => bail!(
-                "published {} but failed to remove temp {} ({error}) and rollback final ({rollback_error})",
+    // Capture the inode before publication so rollback can identify the exact
+    // output this job installed. The enclosing job retains ownership of the
+    // staged path and its cleanup on collision or any other error.
+    let mut published = PublishedPipeOutput::capture(temp_path)?;
+    let mut temp = tempfile::TempPath::try_from_path(temp_path)?;
+    temp.disable_cleanup(true);
+    temp.persist_noclobber(final_path)
+        .map_err(|e| e.error)
+        .with_context(|| {
+            format!(
+                "refusing to replace PIPE output {} while publishing {}",
                 final_path.display(),
                 temp_path.display(),
-            ),
-        };
-    }
+            )
+        })?;
+    published.path = final_path.to_owned();
     Ok(published)
 }
 
@@ -1739,6 +1848,7 @@ fn pipe_metadata_json_for_config(config: &PipeCliRunConfig) -> Result<Value> {
         config.backend,
         &container,
         selected_frame_count,
+        config.admit_custom_vignette()?,
     )?;
     if let Some(message) = preflight.geometry.recovery_message() {
         eprintln!("{message}");
@@ -1861,12 +1971,16 @@ fn pipe_metadata_sidecar_json(
     let root = value
         .as_object_mut()
         .context("PIPE sidecar builder did not return an object")?;
+    if preflight.custom_vignette.is_some() {
+        root.insert("spatial_gain_source".into(), json!("custom-vignette-map"));
+    }
     root.insert(
         "resolved_output_geometry".into(),
         json!({
             "declared_width": preflight.geometry.declared.width,
             "declared_height": preflight.geometry.declared.height,
             "encoded_geometry_scope": "first_logical_frame",
+            "first_frame_sensor_registration": preflight.geometry.sensor_registration,
             "encoded_width": preflight.geometry.encoded.map(|d| d.width),
             "encoded_height": preflight.geometry.encoded.map(|d| d.height),
             "effective_width": preflight.dimensions.width,
@@ -1945,9 +2059,9 @@ fn pipe_metadata_sidecar_json(
 }
 fn payload_layout_label(layout: FramePayloadLayout) -> String {
     match layout {
-        FramePayloadLayout::CompressedRawcodecType7 => "compressed_rawcodec_type7".to_string(),
-        FramePayloadLayout::BinnedRaw16Type6 { row_stride } => {
-            format!("binned_raw16_type6:row_stride={row_stride}")
+        FramePayloadLayout::CompressedRawcodecType7 => layout.label().to_string(),
+        FramePayloadLayout::Raw16Type6(type6) => {
+            format!("{}:row_stride={}", layout.label(), type6.row_stride)
         }
     }
 }
@@ -1987,7 +2101,6 @@ fn path_stem(path: &Path) -> Result<String> {
     }
     Ok(stem.to_string())
 }
-
 // Narrow orchestration adapters retain production metadata/layout/publication owners.
 pub(crate) fn pipe_sidecar_paths(input: &Path, directory: &Path) -> Result<(PathBuf, PathBuf)> {
     let outputs = resolve_pipe_visible_outputs(input, None, directory)?;
@@ -2006,12 +2119,34 @@ pub(crate) struct PreparedPipeExportFacts {
 
 pub(crate) fn pipe_export_facts_for_input(
     input: &Path,
+    custom_vignette: Option<&CustomVignetteProfile>,
     cancelled: impl Fn() -> bool,
 ) -> Result<PreparedPipeExportFacts> {
     let container = McrawContainer::open_for_display_with_audio(input)?;
+    pipe_export_facts_from_container(&container, custom_vignette, cancelled)
+}
+
+pub(crate) fn pipe_export_facts_from_container(
+    container: &McrawContainer,
+    custom_vignette: Option<&CustomVignetteProfile>,
+    cancelled: impl Fn() -> bool,
+) -> Result<PreparedPipeExportFacts> {
     container.prepare_geometry_with_cancel(cancelled)?;
+    if let Some(profile) = custom_vignette {
+        let frame = container.frame_metadata(FrameNumber(0))?;
+        let bayer = container
+            .container_metadata()
+            .sensor_arrangement
+            .bayer_pattern()
+            .context("unsupported CFA for custom vignette profile")?;
+        profile.validate_geometry(
+            frame,
+            bayer,
+            container.resolved_frame_geometry(FrameNumber(0))?,
+        )?;
+    }
     Ok(PreparedPipeExportFacts {
-        facts: pipe_example_facts_from_container(&container)?,
+        facts: pipe_example_facts_from_container(container)?,
         frames: u64::try_from(container.frame_count())?,
         has_audio: container.audio_info().is_some(),
         recovery_message: container

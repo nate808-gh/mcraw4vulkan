@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-use mcraw4vulkan_core::{FrameDimensions, FramePayloadLayout};
+use mcraw4vulkan_core::{FrameDimensions, FramePayloadLayout, Type6Layout};
 use serde_json::Value;
 
 use crate::error::McrawContainerError as DecodeError;
@@ -14,6 +14,7 @@ use crate::lens_shading_map::LensShadingMap;
 // directly. Output layers can map this typed metadata into their own formats.
 #[derive(Debug, Clone)]
 pub struct FrameMetadata {
+    pub capture_window: Option<crate::CaptureWindow>,
     pub dimensions: FrameDimensions,
     /// No per-frame crop, origin, transform or CFA override requiring another mapping.
     pub origin_zero_mapping: bool,
@@ -29,6 +30,8 @@ pub struct FrameMetadata {
     pub dynamic_white_level: Option<f64>,
     pub dynamic_black_level: Option<[f64; 4]>,
     pub lens_shading_map: Option<LensShadingMap>,
+    /// Consult only when this frame's embedded correction is requested.
+    pub lens_shading_map_error: Option<String>,
     pub as_shot_neutral: Option<[f64; 3]>,
     pub color_overrides: crate::ColorMetadataOverrides,
 }
@@ -103,10 +106,9 @@ impl FrameMetadata {
                 projection.insert(key.to_owned(), v.clone());
             }
         }
-        Ok((
-            Self::parse(&Value::Object(projection).to_string())?,
-            understood_origin,
-        ))
+        let mut metadata = Self::parse(&Value::Object(projection).to_string())?;
+        metadata.capture_window = crate::CaptureWindow::read(&value);
+        Ok((metadata, understood_origin))
     }
 
     /// Sole geometry policy. Normal layouts retain their declared extent.
@@ -125,6 +127,7 @@ impl FrameMetadata {
             return Err(invalid("visible dimensions must be non-zero"));
         }
         let mut result = ResolvedFrameGeometry {
+            sensor_registration: None,
             layout_guess: None,
             declared,
             encoded: None,
@@ -133,7 +136,7 @@ impl FrameMetadata {
             reason: None,
             type7: None,
         };
-        if matches!(layout, FramePayloadLayout::BinnedRaw16Type6 { .. }) {
+        if matches!(layout, FramePayloadLayout::Raw16Type6(_)) {
             return Ok(result);
         }
         let evidence = evidence.ok_or_else(|| invalid("missing type-7 geometry header"))?;
@@ -224,10 +227,14 @@ impl FrameMetadata {
         let need_remosaic = parse_optional_bool(&value, "needRemosaic")?;
         let dynamic_white_level = parse_optional_f64(&value, "dynamicWhiteLevel")?;
         let dynamic_black_level = parse_level_values(&value, "dynamicBlackLevel")?;
-        let lens_shading_map = parse_lens_shading_map(&value)?;
+        let (lens_shading_map, lens_shading_map_error) = match parse_lens_shading_map(&value) {
+            Ok(map) => (map, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         let as_shot_neutral = parse_as_shot_neutral(&value)?;
 
         Ok(Self {
+            capture_window: crate::CaptureWindow::read(&value),
             origin_zero_mapping: origin_zero_mapping(&value),
             dimensions,
             original_width,
@@ -242,10 +249,18 @@ impl FrameMetadata {
             dynamic_white_level,
             dynamic_black_level,
             lens_shading_map,
+            lens_shading_map_error,
             as_shot_neutral,
             color_overrides: crate::ColorMetadataOverrides::parse(&value)
                 .map_err(|e| DecodeError::UnsupportedFormat(e.to_string()))?,
         })
+    }
+
+    pub fn embedded_lens_shading_map(&self) -> Result<Option<&LensShadingMap>, &str> {
+        match self.lens_shading_map_error.as_deref() {
+            Some(error) => Err(error),
+            None => Ok(self.lens_shading_map.as_ref()),
+        }
     }
 
     pub fn payload_layout(&self) -> Result<FramePayloadLayout, UnsupportedFramePayloadLayout> {
@@ -253,22 +268,27 @@ impl FrameMetadata {
             CompressionType::Lossless
             | CompressionType::Legacy
             | CompressionType::MotionCamType7 => Ok(FramePayloadLayout::CompressedRawcodecType7),
-            CompressionType::MotionCamType6
-                if self.pixel_format_is("raw16")
-                    && self.is_binned == Some(true)
-                    && self.need_remosaic != Some(true) =>
-            {
-                let Some(row_stride) = self.row_stride else {
-                    return Err(self.unsupported_payload_layout());
+            CompressionType::MotionCamType6 if self.pixel_format_is("raw16") => {
+                let is_binned = match self.is_binned {
+                    Some(true) if self.need_remosaic != Some(true) => true,
+                    Some(false)
+                        if self.is_compressed == Some(true)
+                            && self.need_remosaic == Some(false) =>
+                    {
+                        false
+                    }
+                    _ => return Err(self.unsupported_payload_layout()),
                 };
-                Ok(FramePayloadLayout::BinnedRaw16Type6 { row_stride })
+                let row_stride = self
+                    .row_stride
+                    .ok_or_else(|| self.unsupported_payload_layout())?;
+                Ok(FramePayloadLayout::Raw16Type6(Type6Layout {
+                    row_stride,
+                    is_binned,
+                }))
             }
             _ => Err(self.unsupported_payload_layout()),
         }
-    }
-
-    pub fn payload_layout_diagnostic(&self) -> UnsupportedFramePayloadLayout {
-        self.unsupported_payload_layout()
     }
 
     fn pixel_format_is(&self, expected: &str) -> bool {

@@ -1,0 +1,10 @@
+mundy 0.2.3 source attributions
+
+src/stream_utils/scan.rs and src/stream_utils/unfold_state.rs
+//! This file was copied/adapted from the futures-rs project
+//! and is licensed under either of Apache License, Version 2.0 or MIT license.
+//! <https://github.com/rust-lang/futures-rs>
+
+src/windows/main_thread.rs
+// This code is copied from winit, licensed under the Apache 2.0 license.
+// <https://github.com/rust-windowing/winit/blob/4e3165f3d81b1ee2771d517103c5883ffa2ee29f/src/platform_impl/windows/event_loop.rs>

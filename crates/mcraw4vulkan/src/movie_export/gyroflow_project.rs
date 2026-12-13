@@ -3,12 +3,37 @@
 use super::*;
 use serde_json::{Value, json};
 
-pub const MISSING_GCSV: &str = "File skipped. GCSV file not found";
+mod lens;
+mod motion;
+pub(super) mod recovery;
+use motion::{MotionSource, RecordingStamp};
+
+pub const MISSING_MOTION: &str = "File skipped. No embedded gyro or matching GCSV.";
+
+/// Check this before admitting the configured movie root, which may be offline.
+pub fn fixed_output_root(target: CommandTarget) -> Option<Result<PipeOutputRoot>> {
+    (target == CommandTarget::Macos).then(|| admitted_output_root(None, None))
+}
+
+pub fn directory(root: &PipeOutputRoot) -> PathBuf {
+    root.path().join("gyroflow_projects")
+}
+
+/// The action determines whether the selected lens is a deliberate override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LensIntent {
+    Manual,
+    Batch,
+}
 
 #[derive(Debug, Clone)]
 pub struct ProjectRequest {
+    pub vignette: bool,
+    pub custom_vignette: Option<CustomVignetteProfile>,
+    pub output_root: PipeOutputRoot,
     pub inputs: ExportInputs,
-    pub lens_profile: PathBuf,
+    pub lens_intent: LensIntent,
+    pub lens_profile: Option<PathBuf>,
     pub rolling_shutter_ms: f64,
     pub producer: ProducerLocation,
     pub settings: SettingsSourceChoice,
@@ -20,7 +45,7 @@ impl ProjectRequest {
         ExportOptions {
             backend: ComputeBackendChoice::Gpu,
             settings: self.settings,
-            vignette: true,
+            vignette: self.vignette,
         }
     }
 }
@@ -47,7 +72,16 @@ pub(super) fn event(snapshot: &mut ExportSnapshot, row: usize, stage: ProjectSta
 #[derive(Debug)]
 pub(super) struct ProjectJob {
     pub destination: PathBuf,
-    motion: PathBuf,
+    profile: lens::Profile,
+    motion: motion::Selection,
+    stamp: RecordingStamp,
+}
+
+#[derive(Clone)]
+pub(super) struct ProjectTools {
+    readout: f64,
+    ffprobe: PathBuf,
+    gyroflow: PathBuf,
 }
 
 #[derive(Clone)]
@@ -56,6 +90,140 @@ pub(super) struct ProjectSettings {
     readout: f64,
     ffprobe: PathBuf,
     gyroflow: PathBuf,
+}
+
+impl ProjectJob {
+    pub(super) fn settings(&self, tools: &ProjectTools) -> ProjectSettings {
+        ProjectSettings {
+            lens: self.profile.calibration.clone(),
+            readout: tools.readout,
+            ffprobe: tools.ffprobe.clone(),
+            gyroflow: tools.gyroflow.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum GyroFact {
+    #[default]
+    Unchecked,
+    Missing,
+    Unusable,
+    Selected {
+        embedded: bool,
+        count: usize,
+    },
+    Both {
+        embedded: usize,
+        sidecar: usize,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum LensFact {
+    NotSelected,
+    #[default]
+    Unchecked,
+    Unavailable,
+    NoMatch,
+    Ambiguous,
+    Matched(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LensAdvisory {
+    Manual(&'static str),
+    Guessed,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProjectFacts {
+    pub gyro: GyroFact,
+    pub lens: LensFact,
+    pub reason: String,
+    pub output: Option<PathBuf>,
+    pub recovered: bool,
+    pub ois_on_without_positions: bool,
+    pub lens_advisory: Option<LensAdvisory>,
+}
+
+impl ProjectFacts {
+    pub fn summary(&self, outcome: Outcome) -> String {
+        let samples = |count: usize| {
+            let mut digits = count.to_string();
+            for pos in (1..digits.len()).rev().skip(2).step_by(3) {
+                digits.insert(pos, ',');
+            }
+            format!("{digits} samples")
+        };
+        let gyro = match self.gyro {
+            GyroFact::Unchecked => "not checked".into(),
+            GyroFact::Missing => "not found".into(),
+            GyroFact::Unusable => "unusable".into(),
+            GyroFact::Selected { embedded, count } => format!(
+                "{} — {}",
+                if embedded { "embedded" } else { "GCSV sidecar" },
+                samples(count)
+            ),
+            GyroFact::Both { embedded, sidecar } => format!(
+                "embedded — {}, GCSV sidecar — {}",
+                samples(embedded),
+                samples(sidecar)
+            ),
+        };
+        let lens = match &self.lens {
+            LensFact::NotSelected => "not selected".into(),
+            LensFact::Unchecked => "not checked".into(),
+            LensFact::Unavailable => "unavailable".into(),
+            LensFact::NoMatch => "no match".into(),
+            LensFact::Ambiguous => "ambiguous".into(),
+            LensFact::Matched(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if self.recovered && outcome == Outcome::Succeeded {
+                    format!("estimated projection (selected: {name})").into()
+                } else {
+                    name
+                }
+            }
+        };
+        let status = match outcome {
+            Outcome::Succeeded => format!(
+                "created — {}",
+                self.output.as_deref().unwrap_or(Path::new("")).display()
+            ),
+            Outcome::Canceled => "canceled".into(),
+            _ => format!("{} — {}", outcome.label().to_lowercase(), self.reason),
+        };
+        let mut text =
+            format!("Gyro data: {gyro}\nLens profile: {lens}\nGyroflow project: {status}");
+        match (self.lens_advisory, &self.lens) {
+            (Some(LensAdvisory::Manual(advisory)), _) => {
+                text.push_str("\nWarning: ");
+                text.push_str(advisory);
+            }
+            (Some(LensAdvisory::Guessed), LensFact::Matched(path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                text.push_str(&format!(
+                    "\nNo exact gyroflow lens match. Guessed lens profile {name}. Make sure to review results for correctness"
+                ));
+            }
+            _ => {}
+        }
+        if self.ois_on_without_positions && outcome == Outcome::Succeeded {
+            text.push_str("\nOIS reported on; lens movement unverified.");
+        }
+        text
+    }
+
+    pub fn warning(&self, source: &Path) -> Option<String> {
+        self.recovered.then(||format!("{} had irregular stabilization data. A Gyroflow project was created using automatic recovery. Review the stabilized footage for quality.", source.file_name().unwrap_or_default().to_string_lossy()))
+    }
+}
+
+pub fn selected_lens_profile(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    load_project_lens(&path)?;
+    Ok(path)
 }
 
 pub fn validate_readout(value: f64) -> Result<()> {
@@ -68,41 +236,6 @@ pub fn validate_readout(value: f64) -> Result<()> {
 
 pub fn sibling_motion(source: &Path) -> PathBuf {
     source.with_extension("gcsv")
-}
-
-fn readable_motion(source: &Path) -> Result<PathBuf> {
-    let path = sibling_motion(source);
-    let metadata = match fs::metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(MISSING_GCSV),
-        result => result.with_context(|| format!("cannot inspect GCSV {}", path.display()))?,
-    };
-    ensure!(
-        metadata.is_file(),
-        "GCSV is not a regular file: {}",
-        path.display()
-    );
-    ensure!(metadata.len() > 0, "GCSV is empty: {}", path.display());
-    let file =
-        fs::File::open(&path).with_context(|| format!("GCSV is unreadable: {}", path.display()))?;
-    let mut header = Vec::new();
-    file.take(65536).read_to_end(&mut header)?;
-    // A bounded format envelope check, never a telemetry decoder. The standard
-    // reader must still produce real motion, offsets and processed data below.
-    let header = std::str::from_utf8(&header).context("GCSV header is not UTF-8")?;
-    let mut lines = header.lines();
-    let signature = lines.next() == Some("GYROFLOW IMU LOG");
-    let columns = lines.find(|s| s.starts_with("t,gx,gy,gz"));
-    ensure!(
-        signature && columns.is_some(),
-        "invalid GCSV header: {}",
-        path.display()
-    );
-    ensure!(
-        lines.any(|s| !s.trim().is_empty()),
-        "GCSV has no sample rows: {}",
-        path.display()
-    );
-    Ok(path)
 }
 
 fn read_json(path: &Path, limit: u64) -> Result<Value> {
@@ -119,7 +252,11 @@ fn output_available(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).context("cannot inspect project destination"),
-        Ok(_) => bail!("output already exists: {}", path.display()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("output already exists: {}", path.display()),
+        )
+        .into()),
     }
 }
 
@@ -148,12 +285,19 @@ fn requested_readout_direction(lens: &Value, readout: f64) -> Result<Option<&str
     Ok(direction)
 }
 
-fn check_geometry(facts: &PipeExampleFacts, lens: &Value, readout: f64) -> Result<()> {
+fn check_analysis_geometry(facts: &PipeExampleFacts) -> Result<()> {
     ensure!(
-        facts.width % 2 == 0 && facts.height % 2 == 0,
-        "GPU Main10 4:2:0 requires an even raster; no crop or padding will be applied"
+        facts.width.is_multiple_of(2) && facts.height.is_multiple_of(2),
+        "The analysis encoder requires even frame dimensions."
     );
-    validate_readout(readout)?;
+    ensure!(
+        facts.sample_aspect_ratio == crate::PipeAspectRatio::square_pixels(),
+        "Gyroflow analysis requires square PIPE pixels."
+    );
+    Ok(())
+}
+
+fn check_geometry(facts: &PipeExampleFacts, lens: &Value, readout: f64) -> Result<bool> {
     // No guessed mapping from calibration coordinates to a recovered/cropped raster.
     let dimension = lens
         .get("orig_dimension")
@@ -186,12 +330,125 @@ fn check_geometry(facts: &PipeExampleFacts, lens: &Value, readout: f64) -> Resul
         same_raster || declared_scale,
         "lens/source raster mapping is not established: use a matching calibration or an explicit uniform-scale compatible_settings mode; crop/rotation cannot be inferred"
     );
-    ensure!(
-        facts.sample_aspect_ratio == crate::PipeAspectRatio::square_pixels(),
-        "analysis requires the existing square-pixel PIPE geometry"
-    );
     requested_readout_direction(lens, readout)?;
-    Ok(())
+    Ok(same_raster)
+}
+
+fn matching_lens(camera: &Value) -> String {
+    match lens::focal_view(camera) {
+        Some(mm) => format!("a matching {mm:.0} mm lens profile"),
+        None => "a matching lens profile for this clip".into(),
+    }
+}
+
+fn movie_instruction(source: &Path, root: &Path) -> String {
+    let kind = ExportOutputKind::ProRes4444;
+    let mut name = source.file_stem().unwrap_or_default().to_os_string();
+    name.push(kind.movie_suffix());
+    if cfg!(target_os = "macos") {
+        // The project root tells us nothing about the selected ProRes location.
+        return format!(
+            "Open the frame-matched {} in Gyroflow. If needed, export it through PIPE first.",
+            name.to_string_lossy()
+        );
+    }
+    let output = root.join(kind.directory_name()).join(&name);
+    let sibling = source.with_file_name(&name);
+    let movie = if !output.is_file() && sibling.is_file() {
+        sibling
+    } else {
+        output
+    };
+    if movie.is_file() {
+        format!(
+            "Open the frame-matched final movie {} in Gyroflow.",
+            movie.display()
+        )
+    } else {
+        format!(
+            "Export the frame-matched ProRes through PIPE first, then open {} in Gyroflow.",
+            movie.display()
+        )
+    }
+}
+
+pub(super) fn sync_handoff(files: &JobFiles) -> String {
+    let job = &files.job;
+    let project = job.project().expect("project finalizer");
+    let root = project
+        .destination
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(&files.directory);
+    let source = match &project.motion.source {
+        MotionSource::Embedded { .. } => &job.source,
+        MotionSource::Sidecar { path, .. } => path,
+    };
+    format!(
+        "Lens/sync review for {}. {} In Motion data → Open file, select {}. Verify the selected lens and check alignment against the background before saving a separate review project.",
+        job.source.file_name().unwrap_or_default().to_string_lossy(),
+        movie_instruction(&job.source, root),
+        source.display()
+    )
+}
+
+fn ois_review(
+    selected: &motion::Selection,
+    recording: &Path,
+    root: &Path,
+    camera: &Value,
+    profile: Option<&Path>,
+) -> String {
+    let reason = selected.ois.review_reason();
+    let lens = match profile {
+        Some(path) => format!(
+            "Check that the selected calibration {} matches the delivered field of view.",
+            path.display()
+        ),
+        None => format!("This clip also needs {}.", matching_lens(camera)),
+    };
+    let motion = match &selected.source {
+        MotionSource::Embedded { .. } => format!(
+            "In Motion data → Open file, select the original {}. In the tested stock MotionCam workflow, loading the gyro did not apply the indexed lens shifts.",
+            recording.display()
+        ),
+        MotionSource::Sidecar { path, .. } => format!(
+            "In Motion data → Open file, select {} for body gyro. The sidecar cannot supply the recording's lens shifts.",
+            path.display()
+        ),
+    };
+    let warning = if selected.ois.reports_enabled() {
+        " Stabilization may be unacceptable because OIS was enabled."
+    } else {
+        ""
+    };
+    format!(
+        "OIS review. Gyro data found. {reason} The phone gyroscope measures body rotation. A moving lens can make the pictures move differently. The automatic gyro-only project cannot account for that movement. {lens}\nSupervised attempt only: {} {motion} A matching lens alone cannot compensate OIS. Check sync, moving background and frame edges before saving a separate review project.{warning} For future Gyroflow shots, turn OIS off in MotionCam.",
+        movie_instruction(recording, root)
+    )
+}
+
+fn load_project_lens(profile: &Path) -> Result<Value> {
+    ensure!(lens::is_json(profile), "--lensprofile must be a JSON file");
+    let mut value = read_json(profile, 4 * 1024 * 1024)?;
+    ensure!(
+        value["fisheye_params"].is_object(),
+        "lens JSON has no fisheye calibration"
+    );
+    // A lens can supply optics while asking Gyroflow to disable autosync.
+    value
+        .as_object_mut()
+        .context("expected a lens JSON object")?
+        .remove("sync_settings");
+    validate_calibration(&value, &value).context("Select a complete matching lens calibration")?;
+    let matrix = &value["fisheye_params"]["camera_matrix"];
+    ensure!(
+        [0_usize, 1]
+            .into_iter()
+            .all(|i| matrix[i][i].as_f64().is_some_and(|v| v > 0.0)),
+        "lens calibration requires positive pixel focal lengths"
+    );
+    Ok(value)
 }
 
 pub(super) fn run_batch(
@@ -204,24 +461,15 @@ pub(super) fn run_batch(
     let setup = (|| -> Result<RunnerConfig> {
         validate_readout(request.rolling_shutter_ms)?;
         let cwd = std::env::current_dir()?;
-        let profile = absolute(&request.lens_profile, &cwd);
-        ensure!(
-            profile
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("json")),
-            "--lensprofile must be a JSON file"
-        );
-        let lens = read_json(&profile, 4 * 1024 * 1024)?;
-        ensure!(
-            lens.is_object() && lens["fisheye_params"].is_object(),
-            "lens JSON has no fisheye calibration"
-        );
-        let dest = absolute(
-            &crate::dng_mount::default_dng_shared_mount_root()?.join("gyroflow_projects"),
-            &cwd,
-        );
-        result.snapshot.destination = dest.clone();
+        // Resolve optics lazily, after at least one original has usable motion.
+        let profile = request.lens_profile.as_deref();
+        let profiles = lens::Profiles::new(profile, request.lens_intent);
         let options = request.export_options();
+        let custom_vignette = request.custom_vignette.filter(|_| options.vignette);
+        request.output_root.verify()?;
+        let root = request.output_root.path();
+        let dest = directory(&request.output_root);
+        result.snapshot.destination = dest.clone();
         let paths = discover(request.inputs, &cancel)?;
         result.snapshot.total = paths.len();
         ensure!(!paths.is_empty(), "no direct .mcraw files to prepare");
@@ -239,13 +487,14 @@ pub(super) fn run_batch(
             let row = result.add_source(source.clone());
             event(&mut result.snapshot, row, ProjectStage::Checking);
             *lock(&state) = result.snapshot.clone();
-            let admission = (|| -> Result<ProjectJob> {
+            let mut presentation = ProjectFacts::default();
+            let mut failure = Outcome::Failed;
+            let admission = (|| -> Result<Job> {
                 ensure!(!cancel.load(Ordering::Relaxed), "Export canceled.");
                 ensure!(
                     is_mcraw(&source) && fs::metadata(&source)?.is_file(),
                     "source must be a regular .mcraw file"
                 );
-                let motion = readable_motion(&source)?;
                 let stem = source
                     .file_stem()
                     .filter(|s| !s.is_empty())
@@ -258,31 +507,154 @@ pub(super) fn run_batch(
                     seen.insert(source.canonicalize()?),
                     "Duplicate source selection."
                 );
-                ensure!(
-                    names[&stem.to_string_lossy().to_uppercase()] == 1,
-                    "distinct sources have colliding output stems"
-                );
+                if names[&stem.to_string_lossy().to_uppercase()] != 1 {
+                    failure = Outcome::Skipped;
+                    bail!("distinct sources have colliding output stems");
+                }
                 let mut name = stem.to_os_string();
                 name.push(".gyroflow");
                 let destination = dest.join(name);
-                output_available(&destination)?;
-                Ok(ProjectJob {
-                    destination,
-                    motion,
+                if let Err(e) = output_available(&destination) {
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists)
+                    {
+                        failure = Outcome::Skipped;
+                    }
+                    presentation.reason = "Check the project destination.".into();
+                    if failure == Outcome::Skipped {
+                        presentation.reason = "Output already exists.".into();
+                    }
+                    return Err(e);
+                }
+                let stamp = RecordingStamp::read(&source)?;
+                let container =
+                    mcraw4vulkan_mcrawcontainer::McrawContainer::open_for_display_with_audio(
+                        &source,
+                    )
+                    .context("Cannot inspect the original recording")?;
+                let camera: Value = serde_json::from_str(container.container_metadata_json())?;
+                let selected =
+                    motion::select(&container, &source, &camera, &cancel).inspect_err(|e| {
+                        if e.is::<motion::MissingMotion>() {
+                            failure = Outcome::Skipped;
+                            presentation.gyro = GyroFact::Missing;
+                            presentation.reason = "No embedded gyro or matching GCSV.".into();
+                        } else if let Some(review) = e.downcast_ref::<motion::MotionReview>() {
+                            presentation.gyro = review.gyro.clone();
+                            presentation.reason = review.reason.into();
+                        }
+                    })?;
+                presentation.gyro = GyroFact::Selected {
+                    embedded: matches!(selected.source, MotionSource::Embedded { .. }),
+                    count: selected.count,
+                };
+                presentation.ois_on_without_positions =
+                    selected.ois.reports_enabled() && matches!(selected.ois.shifts, Ok(None));
+                result.snapshot.rows[row].reason = selected.detail.clone();
+                let facts = crate::pipe_cli::pipe_export_facts_from_container(
+                    &container,
+                    custom_vignette.as_ref(),
+                    || cancel.load(Ordering::Relaxed),
+                )?;
+                check_analysis_geometry(&facts.facts)?;
+                let frames = container.resolved_clip_geometry()?;
+                let registration = frames.first().and_then(|g| g.sensor_registration);
+                if frames.iter().any(|g| g.sensor_registration != registration) {
+                    presentation.reason = "The lens crop changes during the recording.".into();
+                    bail!("{}", presentation.reason);
+                }
+                let resolved = profiles.resolve(
+                    &camera,
+                    &facts.facts,
+                    selected.physical_mm,
+                    request.rolling_shutter_ms,
+                    registration,
+                );
+                let ois = selected.ois.needs_review();
+                let resolved = match resolved {
+                    Ok(p) => {
+                        presentation.lens = LensFact::Matched(p.path.clone());
+                        presentation.lens_advisory = p.advisory;
+                        result.snapshot.rows[row]
+                            .reason
+                            .push_str(&format!("\nSelected lens profile: {}", p.path.display()));
+                        if let Some(LensAdvisory::Manual(advisory)) = p.advisory {
+                            result.snapshot.rows[row]
+                                .reason
+                                .push_str(&format!("\n{advisory}"));
+                        }
+                        p
+                    }
+                    Err(issue) => {
+                        presentation.lens = match &issue {
+                            lens::LensIssue::NotSelected => LensFact::NotSelected,
+                            lens::LensIssue::NoMatch => LensFact::NoMatch,
+                            lens::LensIssue::Ambiguous => LensFact::Ambiguous,
+                            lens::LensIssue::Unavailable(_) => LensFact::Unavailable,
+                        };
+                        presentation.reason =
+                            issue.reason(&camera, &facts.facts, request.lens_intent);
+                        let mut detail = presentation.reason.clone();
+                        if let lens::LensIssue::Unavailable(error) = issue {
+                            detail.push_str(&format!(" {error}"));
+                        }
+                        if ois {
+                            presentation
+                                .reason
+                                .push_str(if selected.ois.reports_enabled() {
+                                    " OIS was enabled."
+                                } else {
+                                    " Review OIS data."
+                                });
+                            detail.push_str(&format!(
+                                "\n{}",
+                                ois_review(&selected, &source, root, &camera, None)
+                            ));
+                        }
+                        bail!("{detail}");
+                    }
+                };
+                if ois {
+                    presentation.reason = "Review the recording’s OIS lens movement.".into();
+                    bail!(
+                        "{}",
+                        ois_review(&selected, &source, root, &camera, Some(&resolved.path))
+                    );
+                }
+                ensure!(
+                    stamp == RecordingStamp::read(&source)?,
+                    "Original recording changed during admission"
+                );
+                presentation.output = Some(destination.clone());
+                Ok(Job {
+                    source: source.clone(),
+                    row,
+                    facts: facts.facts,
+                    frames: facts.frames,
+                    has_audio: facts.has_audio,
+                    geometry_handoff: facts.geometry_handoff,
+                    output: JobOutput::Project(Box::new(ProjectJob {
+                        destination,
+                        profile: resolved,
+                        motion: selected,
+                        stamp,
+                    })),
                 })
             })();
+            result.snapshot.rows[row].project = Some(presentation);
             match admission {
-                Ok(project) => pending.push_back((row, source, project)),
+                Ok(job) => pending.push_back(job),
                 Err(e) => {
                     let reason = format!("{e:#}");
-                    let outcome = if reason == MISSING_GCSV
-                        || reason.starts_with("output already exists")
-                        || reason.contains("colliding")
-                    {
-                        Outcome::Skipped
+                    let outcome = if cancel.load(Ordering::Relaxed) {
+                        Outcome::Canceled
                     } else {
-                        Outcome::Failed
+                        failure
                     };
+                    let facts = result.snapshot.rows[row].project.as_mut().unwrap();
+                    if facts.reason.is_empty() {
+                        facts.reason = e.to_string();
+                    }
                     result.record(row, outcome, reason);
                 }
             }
@@ -290,23 +662,28 @@ pub(super) fn run_batch(
         *lock(&state) = result.snapshot.clone();
         ensure!(!pending.is_empty(), "no eligible clips to prepare");
         // These optional dependencies are queried only after cheap admission.
-        let gyroflow = resolve_gyroflow(&cwd, &cancel)?;
+        let gyroflow =
+            resolve_gyroflow(&cwd, &cancel).context("A working Gyroflow CLI is required.")?;
         let producer = producer_path(request.producer)?;
-        let ffmpeg = discover_ffmpeg(request.ffmpeg.as_deref(), &cwd)?;
+        let ffmpeg = discover_ffmpeg(request.ffmpeg.as_deref(), &cwd)
+            .context("Select an accessible FFmpeg executable.")?;
         let ffprobe = select_ffprobe(
             &ffmpeg,
             &producer,
             std::env::var_os("PATH").as_deref(),
             &cancel,
-        )?;
-        check_hevc(&ffmpeg, &producer, &cancel)?;
-        prepare_destination(&dest)?;
+        )
+        .context("A working FFprobe is required to check the analysis video.")?;
+        check_hevc(&ffmpeg, &producer, &cancel)
+            .context("The Main10 analysis encoder is unavailable.")?;
+        let marker = request.output_root.prepare(&dest)?;
         Ok(RunnerConfig {
+            custom_vignette,
+            _output_marker: marker,
             producer,
             ffmpeg,
             encoder: VideoEncoding::AnalysisHevc,
-            project: Some(ProjectSettings {
-                lens,
+            project: Some(ProjectTools {
                 readout: request.rolling_shutter_ms,
                 ffprobe,
                 gyroflow,
@@ -321,11 +698,16 @@ pub(super) fn run_batch(
         Ok(config) => config,
         Err(error) => {
             result.problem = Some(format!("{error:#}"));
-            for (row, _, _) in pending {
+            for job in pending {
+                result.report_project_failure(job.row, &error);
                 result.record(
-                    row,
-                    Outcome::Failed,
-                    "Project preparation did not start.".into(),
+                    job.row,
+                    if cancel.load(Ordering::Relaxed) {
+                        Outcome::Canceled
+                    } else {
+                        Outcome::Failed
+                    },
+                    format!("Project preparation did not start: {error:#}"),
                 );
             }
             result.cancellation_requested = cancel.load(Ordering::Relaxed);
@@ -333,30 +715,7 @@ pub(super) fn run_batch(
             return result;
         }
     };
-    let mut jobs = VecDeque::new();
-    for (row, source, project) in pending {
-        let prepared = (|| -> Result<Job> {
-            let facts = crate::pipe_cli::pipe_export_facts_for_input(&source, || {
-                cancel.load(Ordering::Relaxed)
-            })?;
-            let settings = config.project.as_ref().unwrap();
-            check_geometry(&facts.facts, &settings.lens, settings.readout)?;
-            Ok(Job {
-                output: JobOutput::Project(project),
-                source,
-                row,
-                facts: facts.facts,
-                frames: facts.frames,
-                has_audio: facts.has_audio,
-                geometry_handoff: facts.geometry_handoff,
-            })
-        })();
-        match prepared {
-            Ok(job) => jobs.push_back(job),
-            Err(e) => result.record(row, Outcome::Failed, format!("{e:#}")),
-        }
-    }
-    run_schedule(config, jobs, result, cancel, state)
+    run_schedule(config, pending, result, cancel, state)
 }
 
 // The stock macOS CLI permits its Application Support subtree. Allocate the
@@ -372,6 +731,7 @@ fn owned_job_directory_from_home(home: &Path, cwd: &Path) -> Result<PathBuf> {
     ensure!(!home.as_os_str().is_empty(), "HOME is empty");
     let root = absolute(home, cwd).join("Library/Application Support/Gyroflow");
     ensure!(root.is_absolute(), "Gyroflow scratch root must be absolute");
+    fs::create_dir_all(root.parent().expect("Gyroflow application support parent"))?;
     prepare_destination(&root)?;
     owned_directory(&root)
 }
@@ -796,12 +1156,8 @@ fn validate_proxy_streams(value: &Value, files: &JobFiles) -> Result<()> {
         "proxy frame count differs from the producer"
     );
     ensure!(
-        rational_is(
-            &s["avg_frame_rate"],
-            '/',
-            c.fps_num as u64,
-            c.fps_den as u64
-        ) && rational_is(&s["time_base"], '/', 1, c.video_track_timescale as u64)
+        rational_is(&s["avg_frame_rate"], '/', c.fps_num, c.fps_den)
+            && rational_is(&s["time_base"], '/', 1, c.video_track_timescale)
             && number_is(&s["start_pts"], 0.0, 0.0),
         "proxy cadence/time origin mismatch"
     );
@@ -871,9 +1227,19 @@ pub(super) fn start(
 ) -> Result<ExportProcess> {
     validate_proxy(files, settings, config)?;
     let project = files.job.project().unwrap();
-    // Recheck the exact sibling before copying; never substitute a neighbor.
-    readable_motion(&files.job.source)?;
-    fs::copy(&project.motion, files.directory.join("motion.gcsv"))?;
+    ensure!(
+        RecordingStamp::read(&files.job.source)? == project.stamp,
+        "Original recording changed since admission"
+    );
+    project.motion.stage(
+        &files.job.source,
+        &files.directory.join("motion.gcsv"),
+        &config.cancel,
+    )?;
+    ensure!(
+        RecordingStamp::read(&files.job.source)? == project.stamp,
+        "Original recording changed during extraction"
+    );
     fs::write(
         files.directory.join("lens.json"),
         serde_json::to_vec(&settings.lens)?,
@@ -882,6 +1248,7 @@ pub(super) fn start(
         files.directory.join("settings.gyroflow"),
         serde_json::to_vec(&preset(files, settings)?)?,
     )?;
+    ensure!(!config.cancel.load(Ordering::Relaxed), "Export canceled.");
     let mut command = project_command(files, settings)?;
     let child = command.spawn().with_context(|| {
         format!(
@@ -1042,7 +1409,57 @@ fn validate_calibration(actual: &Value, supplied: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_project(files: &JobFiles, settings: &ProjectSettings) -> Result<()> {
+#[derive(Debug)]
+pub(super) struct NoOffsets;
+impl std::fmt::Display for NoOffsets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gyroflow returned no usable synchronization offsets.")
+    }
+}
+impl std::error::Error for NoOffsets {}
+
+fn validate_offset_fit(offsets: &Value, fps: f64) -> Result<()> {
+    // Permit one frame of local solver uncertainty plus clock drift of up to 0.2%.
+    let mut points = Vec::new();
+    for (time, value) in offsets.as_object().context("invalid offset map")? {
+        points.push((
+            time.parse::<i64>()
+                .context("invalid synchronization window time")?,
+            value
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .context("invalid computed offset")?,
+        ));
+    }
+    ensure!(!points.is_empty(), NoOffsets);
+    ensure!(fps.is_finite() && fps > 0., "invalid project cadence");
+    points.sort_by_key(|p| p.0);
+    // For every earlier window j, |offset[i] - offset[j]| must fit one frame
+    // plus drift over t[i] - t[j]. The extrema below test all such pairs in
+    // one pass, including adjacent windows and the ends of the fitted span.
+    let drift = |t: i64| (i128::from(t) - i128::from(points[0].0)) as f64 * 0.002 / 1000.;
+    let (mut minimum, mut maximum) = (points[0].1, points[0].1);
+    for &(time, offset) in &points {
+        let elapsed_drift = drift(time);
+        let lower = offset - elapsed_drift;
+        let upper = offset + elapsed_drift;
+        if lower - minimum > 1000. / fps || maximum - upper > 1000. / fps {
+            return Err(anyhow!(
+                "Contradictory synchronization offsets (window µs → offset ms): {offsets}"
+            ))
+            .context("Gyroflow returned inconsistent synchronization offsets.");
+        }
+        minimum = minimum.min(lower);
+        maximum = maximum.max(upper);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_project(
+    files: &JobFiles,
+    settings: &ProjectSettings,
+    recovery: Option<&recovery::Recovery>,
+) -> Result<()> {
     let value = read_json(&files.video.with_extension("gyroflow"), 128 * 1024 * 1024)?;
     let f = &files.job.facts;
     let video = &value["video_info"];
@@ -1075,6 +1492,8 @@ pub(super) fn validate_project(files: &JobFiles, settings: &ProjectSettings) -> 
                 < 0.01),
         "project cadence/duration mismatch"
     );
+    validate_readout(settings.readout)?;
+    check_analysis_geometry(f)?;
     check_geometry(f, &value["calibration_data"], settings.readout)?;
     validate_calibration(&value["calibration_data"], &settings.lens)?;
     let stab = &value["stabilization"];
@@ -1156,10 +1575,9 @@ pub(super) fn validate_project(files: &JobFiles, settings: &ProjectSettings) -> 
         "project did not retain source gyro and requested optical correction"
     );
     ensure!(
-        value["offsets"].as_object().is_some_and(
-            |o| !o.is_empty() && o.values().all(|v| v.as_f64().is_some_and(f64::is_finite))
-        ),
-        "Gyroflow did not produce synchronization offsets"
+        value["synchronization"]["do_autosync"] == true
+            && value["synchronization"]["auto_sync_points"] == false,
+        "Effective synchronization policy changed"
     );
     // Stock mode 3's compressed schema fields. No second gyro decoder or analysis.
     // Reload/deletion and OFX acceptance are covered separately, not claimed here.
@@ -1176,14 +1594,75 @@ pub(super) fn validate_project(files: &JobFiles, settings: &ProjectSettings) -> 
             "project is missing embedded processed data: {key}"
         );
     }
+    validate_offset_fit(&value["offsets"], fps)?;
+    if let Some(r) = recovery {
+        recovery::verify_solution(&value["offsets"], files.job.frames, fps, r)?;
+    }
     Ok(())
 }
 
-pub(super) fn publish(files: &JobFiles) -> Result<()> {
+// Stock Gyroflow's mixed terminal logger writes warnings to stdout alongside
+// progress. Include those bounded diagnostics when project validation fails,
+// without copying the progress stream into the CLI/GUI error message.
+pub(super) fn validation_diagnostics(process: &ExportProcess) -> String {
+    let mut message = process.diagnostics();
+    if let Some(stdout) = &process.stdout {
+        for line in stdout.text().lines() {
+            if line.contains("[WARN]") || line.contains("[ERROR]") {
+                if !message.is_empty() {
+                    message.push('\n');
+                }
+                message.push_str(line);
+            }
+        }
+    }
+    truncate_text(&message, LOG_LIMIT)
+}
+
+pub(super) fn publish(files: &JobFiles, canceled: impl Fn() -> bool) -> Result<()> {
     let destination = &files.job.project().unwrap().destination;
-    output_available(destination)?;
-    crate::pipe_cli::publish_movie_no_replace(&files.video.with_extension("gyroflow"), destination)
-        .context("cannot publish Gyroflow project without replacement")
+    let source = files.video.with_extension("gyroflow");
+    ensure!(!canceled(), "Export canceled.");
+    match crate::pipe_cli::publish_movie_no_replace(&source, destination) {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::CrossesDevices) =>
+        {
+            publish_project_copy(&source, destination, canceled)
+        }
+        result => result,
+    }
+    .with_context(|| {
+        format!(
+            "cannot publish Gyroflow project without replacement at {}",
+            destination.display()
+        )
+    })
+}
+
+// The macOS job stays in Gyroflow's Application Support directory. Copy only
+// its validated project. The final name appears only after the complete file
+// is ready on the destination volume.
+fn publish_project_copy(
+    source: &Path,
+    destination: &Path,
+    canceled: impl Fn() -> bool,
+) -> Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(
+        destination
+            .parent()
+            .context("project has no output directory")?,
+    )?;
+    let mut original = fs::File::open(source)?;
+    let copied = std::io::copy(&mut original, &mut staged)?;
+    ensure!(
+        copied == original.metadata()?.len(),
+        "project changed during publication"
+    );
+    staged.as_file().sync_all()?;
+    ensure!(!canceled(), "Export canceled.");
+    staged.persist_noclobber(destination).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1205,15 +1684,7 @@ pub(super) fn guard_directory(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-pub(super) fn cleanup(files: &JobFiles) -> Result<()> {
-    #[cfg(windows)]
-    let mut guard = lock(&files.directory_guard);
-    #[cfg(windows)]
-    ensure!(
-        guard.is_some(),
-        "cleanup failed: owned directory identity guard was lost; inspect {}",
-        files.directory.display()
-    );
+fn verify_job_directory(files: &JobFiles) -> Result<()> {
     let meta =
         fs::symlink_metadata(&files.directory).context("owned project directory disappeared")?;
     ensure!(
@@ -1236,6 +1707,19 @@ pub(super) fn cleanup(files: &JobFiles) -> Result<()> {
             files.directory.display()
         );
     }
+    Ok(())
+}
+
+pub(super) fn cleanup(files: &JobFiles) -> Result<()> {
+    #[cfg(windows)]
+    let mut guard = lock(&files.directory_guard);
+    #[cfg(windows)]
+    ensure!(
+        guard.is_some(),
+        "cleanup failed: owned directory identity guard was lost; inspect {}",
+        files.directory.display()
+    );
+    verify_job_directory(files)?;
     let allowed = [
         files.video.clone(),
         files.video.with_extension("gyroflow"),
@@ -1249,7 +1733,10 @@ pub(super) fn cleanup(files: &JobFiles) -> Result<()> {
     let entries = fs::read_dir(&files.directory)?.collect::<std::io::Result<Vec<_>>>()?;
     for entry in &entries {
         ensure!(
-            allowed.contains(&entry.path()) && entry.file_type()?.is_file(),
+            (allowed.contains(&entry.path())
+                || files.custom_vignette_file.as_ref() == Some(&entry.path())
+                || (files.owns_projection_tracks && entry.file_name() == "projection.trf"))
+                && entry.file_type()?.is_file(),
             "cleanup failed: unexpected owned-directory entry {}; left for inspection",
             entry.path().display()
         );

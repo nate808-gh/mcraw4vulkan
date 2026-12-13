@@ -97,20 +97,8 @@ impl InodeMap {
         self.has_audio
     }
 
-    pub fn root_inode(&self) -> u64 {
-        ROOT_INODE
-    }
-
     pub fn clip_dir_inode(&self) -> u64 {
         CLIP_DIR_INODE
-    }
-
-    pub fn audio_inode(&self) -> u64 {
-        AUDIO_WAV_INODE
-    }
-
-    pub fn first_frame_inode(&self) -> u64 {
-        FIRST_FRAME_INODE
     }
 
     // Return the stable inode for one DNG frame index.
@@ -178,31 +166,6 @@ impl InodeMap {
 
         let frame_index = self.frame_index_for_name(name)?;
         self.frame_inode(frame_index)
-    }
-
-    // Return the virtual node for a child file inside the clip directory.
-    pub fn node_for_name(&self, name: &OsStr) -> Option<VirtualNode> {
-        if self.has_audio && name == OsStr::new(&self.audio_filename()) {
-            return Some(VirtualNode::AudioWav);
-        }
-
-        self.frame_index_for_name(name)
-            .map(|frame_index| VirtualNode::DngFrame { frame_index })
-    }
-
-    // Return the child name for an inode.
-    //
-    // Root itself has no child name, so ROOT_INODE returns None.
-    pub fn child_name_for_inode(&self, inode: u64) -> Option<OsString> {
-        match inode {
-            ROOT_INODE => None,
-            CLIP_DIR_INODE => Some(OsString::from(self.clip_stem())),
-            AUDIO_WAV_INODE if self.has_audio => Some(OsString::from(self.audio_filename())),
-            _ => {
-                let frame_index = self.frame_index_for_inode(inode)?;
-                self.frame_filename(frame_index).map(OsString::from)
-            }
-        }
     }
 
     // Return one directory child entry for a name.

@@ -1,5 +1,4 @@
-//! Small safe incremental SHA-256 derived from the workspace's audited
-//! RNA-polymerase implementation, extended here for streaming source clips.
+//! Incremental SHA-256 for hashing source clips while streaming.
 
 const INITIAL: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,

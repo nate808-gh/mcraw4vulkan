@@ -20,9 +20,10 @@ use mcraw4vulkan_mcrawcontainer::{
     ContainerMetadata, FrameMetadata, McrawContainer, SensorArrangement,
 };
 use mcraw4vulkan_vignette::{
-    FixedPointVignetteInputFacts, GpuUploadedFullResolutionGainMap, GpuVignetteCorrectionParams,
-    GpuVignetteCorrector, PreparedFixedLensShadingMap, VignetteCoordinateMapping,
-    VignetteCorrectionInputFacts, VignetteCorrectionMode, VignetteGainMapFingerprint,
+    CustomVignetteProfile, FixedPointVignetteInputFacts, GpuUploadedFullResolutionGainMap,
+    GpuVignetteCorrectionParams, GpuVignetteCorrector, PreparedFixedLensShadingMap,
+    VignetteCoordinateMapping, VignetteCorrectionInputFacts, VignetteCorrectionMode,
+    VignetteGainMapFingerprint,
 };
 
 // Backend choice for generating complete DNG frame bytes.
@@ -44,8 +45,6 @@ pub enum DngGenerationExecutionPolicy {
 }
 
 impl DngGenerationExecutionPolicy {
-    pub const FINAL_APP_FACING_VALUES: [Self; 1] = [Self::Inflight2Default];
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Inflight2Default => "inflight_2_default",
@@ -59,10 +58,11 @@ impl DngGenerationExecutionPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DngGenerationConfig {
     pub backend: DngGenerationBackend,
     pub vignette_mode: DngSinkVignetteMode,
+    pub custom_vignette_profile: Option<CustomVignetteProfile>,
     pub execution_policy: DngGenerationExecutionPolicy,
 }
 
@@ -73,6 +73,7 @@ impl Default for DngGenerationConfig {
                 backend_preference: GpuBackendPreference::VulkanOnly,
             },
             vignette_mode: DngSinkVignetteMode::default(),
+            custom_vignette_profile: None,
             execution_policy: DngGenerationExecutionPolicy::Inflight2Default,
         }
     }
@@ -104,6 +105,7 @@ pub struct DngFrameGenerator {
     cpu_frame_decoder: CpuFrameDecoder,
     dng_writer: DngWriter,
     vignette_mode: DngSinkVignetteMode,
+    custom_vignette_profile: Option<CustomVignetteProfile>,
     backend: ActiveDngGenerationBackend,
     raw_payload_scratch: Vec<u8>,
 }
@@ -117,6 +119,7 @@ pub struct DngFrameByteLenCalculator {
     container: McrawContainer,
     dng_writer: DngWriter,
     vignette_mode: DngSinkVignetteMode,
+    custom_vignette_profile: Option<CustomVignetteProfile>,
 }
 
 enum ActiveDngGenerationBackend {
@@ -170,6 +173,7 @@ impl DngFrameGenerator {
             DngGenerationConfig {
                 backend,
                 vignette_mode: DngSinkVignetteMode::default(),
+                custom_vignette_profile: None,
                 execution_policy: DngGenerationExecutionPolicy::Inflight2Default,
             },
         )
@@ -194,6 +198,12 @@ impl DngFrameGenerator {
         }
         validate_first_raw_payload(&container)
             .context("failed to validate first raw payload for DNG generation")?;
+        validate_dng_spatial_source(
+            &container,
+            FrameNumber(0),
+            config.vignette_mode,
+            config.custom_vignette_profile.as_ref(),
+        )?;
 
         let backend = match config.backend {
             DngGenerationBackend::Cpu => {
@@ -237,6 +247,7 @@ impl DngFrameGenerator {
                 ..DngWriterConfig::default()
             }),
             vignette_mode: config.vignette_mode,
+            custom_vignette_profile: config.custom_vignette_profile,
             backend,
             raw_payload_scratch: Vec::new(),
         };
@@ -263,6 +274,12 @@ impl DngFrameGenerator {
         }
 
         let frame_number = frame_number_from_index(frame_index)?;
+        validate_dng_spatial_source(
+            &self.container,
+            frame_number,
+            self.vignette_mode,
+            self.custom_vignette_profile.as_ref(),
+        )?;
 
         let dng_description = dng_description_for_container_frame(
             &self.container,
@@ -303,6 +320,7 @@ impl DngFrameGenerator {
                 &mut self.cpu_frame_decoder,
                 &dng_writer,
                 self.vignette_mode,
+                self.custom_vignette_profile.as_ref(),
                 gpu_vignette.as_mut(),
                 frame_index,
             ),
@@ -311,6 +329,7 @@ impl DngFrameGenerator {
                 &dng_writer,
                 gpu_backend,
                 self.vignette_mode,
+                self.custom_vignette_profile.as_ref(),
                 &mut self.raw_payload_scratch,
                 frame_index,
             ),
@@ -347,6 +366,7 @@ impl DngFrameGenerator {
                             &dng_writer,
                             gpu_backend,
                             self.vignette_mode,
+                            self.custom_vignette_profile.as_ref(),
                             frame_indices,
                             execution_policy.pipeline_depth(),
                         )
@@ -400,6 +420,12 @@ impl DngFrameByteLenCalculator {
 
         validate_first_raw_payload(&container)
             .context("failed to validate first raw payload for DNG metadata sizing")?;
+        validate_dng_spatial_source(
+            &container,
+            FrameNumber(0),
+            config.vignette_mode,
+            config.custom_vignette_profile.as_ref(),
+        )?;
 
         if let Some(message) = container
             .resolved_frame_geometry(FrameNumber(0))?
@@ -416,6 +442,7 @@ impl DngFrameByteLenCalculator {
                 ..DngWriterConfig::default()
             }),
             vignette_mode: config.vignette_mode,
+            custom_vignette_profile: config.custom_vignette_profile,
         })
     }
 
@@ -433,6 +460,12 @@ impl DngFrameByteLenCalculator {
         }
 
         let frame_number = frame_number_from_index(frame_index)?;
+        validate_dng_spatial_source(
+            &self.container,
+            frame_number,
+            self.vignette_mode,
+            self.custom_vignette_profile.as_ref(),
+        )?;
         let dng_description = dng_description_for_container_frame(
             &self.container,
             frame_number,
@@ -498,6 +531,7 @@ fn generate_frames_gpu_canonical_dng_in_flight(
     dng_writer: &DngWriter,
     gpu_backend: &mut ActiveGpuDngBackend,
     vignette_mode: DngSinkVignetteMode,
+    custom_profile: Option<&CustomVignetteProfile>,
     frame_indices: &[usize],
     pipeline_depth: usize,
 ) -> Result<Vec<GeneratedDngFrame>> {
@@ -550,8 +584,9 @@ fn generate_frames_gpu_canonical_dng_in_flight(
                     let facts = fixed_vignette_facts_for_frame(
                         container.container_metadata(),
                         frame_metadata,
-                        VignetteCorrectionMode::Enabled,
-                    )?.with_resolved_geometry(container.resolved_frame_geometry(frame_number)?)
+                        container.resolved_frame_geometry(frame_number)?,
+                        custom_profile,
+                    )
                     .with_context(|| {
                         format!(
                             "failed to build in-flight LumaPlane0 vignette facts for frame {frame_index}"
@@ -711,6 +746,7 @@ fn generate_frame_cpu(
     cpu_frame_decoder: &mut CpuFrameDecoder,
     dng_writer: &DngWriter,
     vignette_mode: DngSinkVignetteMode,
+    custom_profile: Option<&CustomVignetteProfile>,
     gpu_vignette: Option<&mut ActiveGpuVignetteBackend>,
     frame_index: usize,
 ) -> Result<GeneratedDngFrame> {
@@ -764,9 +800,9 @@ fn generate_frame_cpu(
             let facts = fixed_vignette_facts_for_frame(
                 container.container_metadata(),
                 frame_metadata,
-                VignetteCorrectionMode::Enabled,
-            )?
-            .with_resolved_geometry(container.resolved_frame_geometry(frame_number)?)
+                container.resolved_frame_geometry(frame_number)?,
+                custom_profile,
+            )
             .with_context(|| {
                 format!("failed to build LumaPlane0 vignette facts for frame {frame_index}")
             })?;
@@ -835,6 +871,7 @@ fn generate_frame_gpu_canonical_dng(
     dng_writer: &DngWriter,
     gpu_backend: &mut ActiveGpuDngBackend,
     vignette_mode: DngSinkVignetteMode,
+    custom_profile: Option<&CustomVignetteProfile>,
     raw_payload_scratch: &mut Vec<u8>,
     frame_index: usize,
 ) -> Result<GeneratedDngFrame> {
@@ -881,13 +918,13 @@ fn generate_frame_gpu_canonical_dng(
 
                 output.value
             }
-            FramePayloadLayout::BinnedRaw16Type6 { row_stride } => {
+            FramePayloadLayout::Raw16Type6(type6) => {
                 let output = gpu_backend
                     .backend
                     .decode_legacy_raw16_payload_to_canonical_bayer_u16_mapped(
                         raw_payload_scratch,
                         dng_description.extraction_dimensions(),
-                        row_stride,
+                        type6,
                         |mapped_pixel_bytes| {
                             let frame = mapped_prefix_to_owned_frame(
                                 mapped_pixel_bytes,
@@ -919,9 +956,9 @@ fn generate_frame_gpu_canonical_dng(
             let facts = fixed_vignette_facts_for_frame(
                 container.container_metadata(),
                 frame_metadata,
-                VignetteCorrectionMode::Enabled,
-            )?
-            .with_resolved_geometry(container.resolved_frame_geometry(frame_number)?)
+                container.resolved_frame_geometry(frame_number)?,
+                custom_profile,
+            )
             .with_context(|| {
                 format!("failed to build LumaPlane0 vignette facts for frame {frame_index}")
             })?;
@@ -973,13 +1010,13 @@ fn generate_frame_gpu_canonical_dng(
 
                     output.value
                 }
-                FramePayloadLayout::BinnedRaw16Type6 { row_stride } => {
+                FramePayloadLayout::Raw16Type6(type6) => {
                     let output = gpu_backend
                         .backend
                         .decode_legacy_raw16_payload_to_canonical_bayer_u16_mapped_with_vignette(
                             raw_payload_scratch,
                             dng_description.extraction_dimensions(),
-                            row_stride,
+                            type6,
                             Some(OptionalGpuVignetteCorrection {
                                 corrector: &mut vignette.corrector,
                                 uploaded_gain_map,
@@ -1107,30 +1144,71 @@ fn ensure_uploaded_gain_map<'a>(
         .uploaded)
 }
 
+// Lengths and lazy reads describe one admitted spatial source. Sizing only needs the
+// geometry and profile bounds; the automatic path need not quantize a map here.
+fn validate_dng_spatial_source(
+    container: &McrawContainer,
+    frame_number: FrameNumber,
+    mode: DngSinkVignetteMode,
+    custom_profile: Option<&CustomVignetteProfile>,
+) -> Result<()> {
+    if mode == DngSinkVignetteMode::None {
+        return Ok(());
+    }
+    let frame = container.frame_metadata(frame_number)?;
+    if let Some(profile) = custom_profile {
+        fixed_vignette_facts_for_frame(
+            container.container_metadata(),
+            frame,
+            container.resolved_frame_geometry(frame_number)?,
+            Some(profile),
+        )?;
+    } else {
+        frame
+            .embedded_lens_shading_map()
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+    }
+    Ok(())
+}
+
 fn fixed_vignette_facts_for_frame<'a>(
     container_metadata: &ContainerMetadata,
     frame_metadata: &'a FrameMetadata,
-    mode: VignetteCorrectionMode,
+    geometry: mcraw4vulkan_core::ResolvedFrameGeometry,
+    custom_profile: Option<&'a CustomVignetteProfile>,
 ) -> Result<FixedPointVignetteInputFacts<'a>> {
-    let lens_shading_map = frame_metadata
-        .lens_shading_map
-        .as_ref()
-        .context("frame metadata missing lensShadingMap")?;
-    let fixed_map = PreparedFixedLensShadingMap::from_typed_map(lens_shading_map)
-        .context("failed to prepare fixed lens shading map")?;
+    let pattern = bayer_pattern_from_sensor_arrangement(&container_metadata.sensor_arrangement)?;
+    let fixed_map = if let Some(profile) = custom_profile {
+        profile.validate_geometry(frame_metadata, pattern, geometry)?;
+        profile.prepared()
+    } else {
+        let embedded = frame_metadata
+            .embedded_lens_shading_map()
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?
+            .context("frame metadata missing lensShadingMap")?;
+        PreparedFixedLensShadingMap::from_typed_map(embedded)
+            .context("failed to prepare fixed lens shading map")?
+    };
     let input_facts = VignetteCorrectionInputFacts::new(
-        mode,
+        VignetteCorrectionMode::Enabled,
         VignetteCoordinateMapping::VisibleFrame,
         frame_metadata.dimensions,
-        bayer_pattern_from_sensor_arrangement(&container_metadata.sensor_arrangement)?,
+        pattern,
         None,
         input_black_level(container_metadata, frame_metadata)?,
         output_white_level(container_metadata, frame_metadata)?,
     )
     .context("failed to build typed vignette input facts")?;
 
-    FixedPointVignetteInputFacts::from_input_facts_with_fixed_map(&input_facts, Some(fixed_map))
-        .context("failed to build fixed-point vignette input facts")
+    let facts = FixedPointVignetteInputFacts::from_input_facts_with_fixed_map(
+        &input_facts,
+        Some(fixed_map),
+    )?
+    .with_resolved_geometry(geometry)?;
+    if let Some(profile) = custom_profile {
+        profile.validate_coefficients(&facts)?;
+    }
+    Ok(facts)
 }
 
 fn input_black_level(

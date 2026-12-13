@@ -29,20 +29,3 @@ pub struct AudioSyncInfo {
     pub sample_frames_to_insert_silence: u64,
     pub sync_is_within_one_second: bool,
 }
-
-// Read-only summary of AUDIO_DATA chunk timing and sample ranges.
-//
-// Timestamps are nanoseconds; start and end positions count sample frames.
-// This value owns no mutable decoder or alignment state.
-#[derive(Debug, Clone, Copy)]
-pub struct AudioChunkTimingInfo {
-    pub chunk_count: usize,
-    pub timestamped_chunk_count: usize,
-    pub first_timestamp_ns: Option<i64>,
-    pub last_timestamp_ns: Option<i64>,
-    pub timestamp_span_ns: Option<i128>,
-    pub min_timestamp_delta_ns: Option<i128>,
-    pub max_timestamp_delta_ns: Option<i128>,
-    pub first_start_sample: Option<u64>,
-    pub last_end_sample: Option<u64>,
-}

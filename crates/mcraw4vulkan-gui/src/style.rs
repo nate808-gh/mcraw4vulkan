@@ -1,4 +1,4 @@
-use egui::{Color32, FontFamily, FontId, Stroke, Style, TextStyle, Vec2, Visuals, pos2, vec2};
+use egui::{Color32, FontFamily, FontId, Stroke, Style, TextStyle, Vec2, Visuals, vec2};
 
 pub const BACKGROUND_RGB: [u8; 3] = [18, 18, 18];
 pub const PANEL_RGB: [u8; 3] = [24, 24, 24];
@@ -11,7 +11,6 @@ pub const BUTTON_DARK_RGB: [u8; 3] = [55, 55, 55];
 pub const ORANGE_EMPHASIS_RGB: [u8; 3] = [206, 123, 91];
 
 pub const OUTER_MARGIN: f32 = 24.0;
-pub const HEADER_HEIGHT: f32 = 72.0;
 pub const SPLASH_PANEL_WIDTH: f32 = 800.0;
 pub const HEADING_FONT_SIZE: f32 = 30.0;
 pub const BODY_FONT_SIZE: f32 = 20.0;
@@ -42,7 +41,11 @@ impl Density {
         normal * if self == Self::Compact { 0.9 } else { 1.0 }
     }
     pub fn margin(self) -> f32 {
-        if self == Self::Compact { 4.0 } else { 24.0 }
+        if self == Self::Compact {
+            4.0
+        } else {
+            OUTER_MARGIN
+        }
     }
     pub fn inset(self) -> f32 {
         if self == Self::Compact { 4.0 } else { 18.0 }
@@ -107,8 +110,12 @@ pub fn body_text() -> Color32 {
     rgb(BODY_TEXT_RGB)
 }
 
-pub fn muted_text() -> Color32 {
-    rgb(MUTED_TEXT_RGB)
+pub fn muted_text(visuals: &Visuals) -> Color32 {
+    if visuals.dark_mode {
+        rgb(MUTED_TEXT_RGB)
+    } else {
+        visuals.text_color()
+    }
 }
 
 pub fn divider() -> Color32 {
@@ -127,6 +134,10 @@ pub fn orange_emphasis() -> Color32 {
     rgb(ORANGE_EMPHASIS_RGB)
 }
 
+pub fn orange_emphasis_stroke() -> Stroke {
+    Stroke::new(2.0_f32, orange_emphasis())
+}
+
 pub fn rgb(value: [u8; 3]) -> Color32 {
     Color32::from_rgb(value[0], value[1], value[2])
 }
@@ -143,12 +154,12 @@ pub fn with_orange_emphasis_button_style<R>(
 }
 
 pub fn apply_orange_emphasis_button_visuals(visuals: &mut Visuals) {
-    let stroke_color = orange_emphasis();
-    visuals.widgets.noninteractive.bg_stroke.color = stroke_color;
-    visuals.widgets.inactive.bg_stroke.color = stroke_color;
-    visuals.widgets.hovered.bg_stroke.color = stroke_color;
-    visuals.widgets.active.bg_stroke.color = stroke_color;
-    visuals.widgets.open.bg_stroke.color = stroke_color;
+    let stroke = orange_emphasis_stroke();
+    visuals.widgets.noninteractive.bg_stroke = stroke;
+    visuals.widgets.inactive.bg_stroke = stroke;
+    visuals.widgets.hovered.bg_stroke = stroke;
+    visuals.widgets.active.bg_stroke = stroke;
+    visuals.widgets.open.bg_stroke = stroke;
 }
 
 pub fn apply_project_style(context: &egui::Context) {
@@ -184,47 +195,72 @@ pub fn apply_density(context: &egui::Context, density: Density) {
     } else {
         vec2(56.0, 32.0)
     };
-    style.visuals = project_visuals();
-    context.set_style(style);
+    let mut light = style.clone();
+    light.visuals = project_visuals_for(egui::Theme::Light);
+    context.set_style_of(egui::Theme::Light, light);
+    style.visuals = project_visuals_for(egui::Theme::Dark);
+    context.set_style_of(egui::Theme::Dark, style);
     context.data_mut(|data| data.insert_temp(density_id(), density));
 }
 
-pub fn project_visuals() -> Visuals {
-    let mut visuals = Visuals::dark();
-    visuals.override_text_color = Some(body_text());
-    visuals.panel_fill = background();
-    visuals.window_fill = panel();
-    visuals.window_stroke = Stroke::new(1.0, divider());
-    visuals.faint_bg_color = panel();
-    visuals.extreme_bg_color = background();
+pub fn set_appearance(context: &egui::Context, preference: impl Into<egui::ThemePreference>) {
+    let preference = preference.into();
+    if context.options(|options| options.theme_preference) != preference {
+        context.set_theme(preference);
+        context.request_repaint();
+    }
+}
+
+pub fn project_visuals_for(theme: egui::Theme) -> Visuals {
+    let mut visuals = theme.default_visuals();
+    let (canvas, surface, title, body, border, button) = match theme {
+        egui::Theme::Dark => (
+            background(),
+            panel(),
+            header_text(),
+            body_text(),
+            divider(),
+            button_dark(),
+        ),
+        egui::Theme::Light => (
+            Color32::WHITE,
+            Color32::from_gray(247),
+            Color32::BLACK,
+            Color32::BLACK,
+            Color32::from_gray(156),
+            Color32::from_gray(231),
+        ),
+    };
+    visuals.override_text_color = Some(body);
+    visuals.panel_fill = canvas;
+    visuals.window_fill = surface;
+    visuals.window_stroke = Stroke::new(1.0_f32, border);
+    visuals.faint_bg_color = surface;
+    visuals.extreme_bg_color = canvas;
     visuals.hyperlink_color = bright_blue();
     visuals.selection.bg_fill = bright_blue();
-    visuals.selection.stroke = Stroke::new(1.0, header_text());
-    visuals.warn_fg_color = body_text();
-    visuals.error_fg_color = body_text();
+    visuals.selection.stroke = Stroke::new(1.0_f32, title);
+    visuals.warn_fg_color = body;
+    visuals.error_fg_color = body;
 
-    visuals.widgets.noninteractive.bg_fill = panel();
-    visuals.widgets.noninteractive.weak_bg_fill = panel();
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, divider());
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, body_text());
+    visuals.widgets.noninteractive.bg_fill = surface;
+    visuals.widgets.noninteractive.weak_bg_fill = surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, body);
 
-    visuals.widgets.inactive.bg_fill = button_dark();
-    visuals.widgets.inactive.weak_bg_fill = button_dark();
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, divider());
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, body_text());
+    visuals.widgets.inactive.bg_fill = button;
+    visuals.widgets.inactive.weak_bg_fill = button;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, body);
 
     visuals.widgets.hovered.bg_fill = bright_blue();
     visuals.widgets.hovered.weak_bg_fill = bright_blue();
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, bright_blue());
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, header_text());
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, bright_blue());
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, title);
 
     visuals.widgets.active.bg_fill = bright_blue();
     visuals.widgets.active.weak_bg_fill = bright_blue();
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, bright_blue());
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, header_text());
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, bright_blue());
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, title);
     visuals
-}
-
-pub fn logical_screen_rect(width: u32, height: u32) -> egui::Rect {
-    egui::Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(width as f32, height as f32))
 }

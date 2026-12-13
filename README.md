@@ -2,12 +2,12 @@
 
 # mcraw4vulkan
 
-mcraw4vulkan is a Rust application for displaying and processing MotionCam RAW
+mcraw4vulkan is a Rust application which focuses on using the GPU to display and process MotionCam RAW
 `.mcraw` recordings.
 
 ## Public Beta status
 
-This source tree is Beta 0.9.7. Preserve original recordings and validate
+This source tree is Beta 0.9.8. Preserve original recordings and validate
 outputs before relying on them in a production workflow. Interfaces and package
 details may change as Beta feedback is incorporated.
 
@@ -24,7 +24,7 @@ optimizer workflows.
 - Vulkan/wgpu accelerated `.mcraw` decoding, with a CPU parity path available
   as an explicit manual fallback.
 - CLI and GUI applications.
-- Quick Preview and full decoded Display playback.
+- Quick Preview decodes and displays the .mcraw file
 - Direct planar `yuv444p12le` PIPE output with TV range, BT.2020 primaries,
   AppleLog transfer, BT.2020 NCL matrix coefficients, and no alpha channel.
   Supported input audio is extracted through the
@@ -34,6 +34,7 @@ optimizer workflows.
   them.
 - An optimizer that selects between the two supported production payload
   profiles.
+- Effortlessly synchronize gyroflow data or separate .gcsv gyroflow data with the video to create a .gyroflow project file that can be used with the Gyroflow OFX plugin
 
 ## Supported operating systems
 
@@ -57,6 +58,10 @@ or ProjFS on Windows.
 The preflight checker reports the platform capabilities needed by the GUI.
 Package-specific runtime details are documented under `packaging/`.
 
+Export of ProRes 4444, ProRes 422, ProRes Proxy, and Gyroflow projects requires FFmpeg to be installed. 
+
+Gyroflow projects also requires Gyroflow to be installed.
+
 ## Installation
 
 Build the three release executables from this source tree as described below,
@@ -68,16 +73,31 @@ processes.
 
 ## Quick start
 
+For a list of commands and examples, run `mcraw4vulkan --help` or read the
+[CLI help file](crates/mcraw4vulkan/CLI-HELP.txt).
+
 Display a clip with the default GPU path:
 
 ```sh
 mcraw4vulkan display FILE.mcraw
 ```
 
+To use a manually selected MotionCam custom vignette profile:
+
+```sh
+mcraw4vulkan display --with-vig-correction --custom-vignette-map profile.json FILE.mcraw
+```
 Launch the graphical interface through the preflight checker:
 
 ```sh
 mcraw4vulkan-preflight-check --gui mcraw4vulkan-gui
+```
+
+Mount one clip as a virtual DNG and audio directory:
+
+
+```sh
+mcraw4vulkan dng FILE.mcraw
 ```
 
 Write the direct-YUV byte stream and version-4 metadata beside an output file:
@@ -85,9 +105,6 @@ Write the direct-YUV byte stream and version-4 metadata beside an output file:
 ```sh
 mcraw4vulkan pipe --output clip.yuv444p12le FILE.mcraw
 ```
-
-`--output` applies the shared Apple Log filename stem; shell redirection uses
-the filename chosen by the shell.
 
 PIPE always encodes **original Apple Log / BT.2020 D65 / BT.2020 NCL / TV
 range**, with 12 meaningful bits in little-endian 16-bit planar Y/Cb/Cr lanes
@@ -103,6 +120,49 @@ The examples set `-color_primaries bt2020 -colorspace bt2020nc -color_range tv
 it does not automatically identify Apple Log. Neither the sidecar nor the
 filename guarantees automatic editor recognition.
 
+
+### Managed PIPE exports
+
+Select **Pipe Output Folder** in the GUI or save the parent directory from the CLI.
+For example, the following commands save a destination and export all recordings
+directly inside a source folder.
+
+```sh
+mcraw4vulkan pipe --output-location "Editing" --export-folder "Day 1 Shots" 
+```
+
+The selected parent must exist. Selection establishes the `mcraw4vulkan` directory
+and records its identity in the playlist. If a drive is offline, reconnect it before
+exporting to it. Confirm a folder saved by an earlier version by selecting it again.
+
+With this selection, ProRes 4444 and 422 movies
+and their JSON sidecars go under `Editing/mcraw4vulkan/exported_movies/`.
+Proxy movies and their sidecars go under `Editing/mcraw4vulkan/exported_proxies/`.
+On Linux and Windows, Gyroflow projects use `gyroflow_projects/` under the selected
+`mcraw4vulkan/` directory. On macOS, Gyroflow projects always go under
+`$HOME/mcraw4vulkan/gyroflow_projects/`, regardless of the selected parent.
+The default parent is the user's home or profile directory.
+
+```powershell
+mcraw4vulkan pipe --output-location "Edit Media" --export-proxy "Clips\take.mcraw"
+```
+
+### Gyroflow projects
+
+```sh
+mcraw4vulkan pipe --gyroflow-project --lensprofile "lens calibration.json" FILE.mcraw
+```
+
+The project workflow uses embedded gyro data or a same-stem sibling `.gcsv`.
+Choose a Gyroflow lens calibration for the recorded view and geometry. A
+descriptive camera or lens mismatch gives a warning for an applicable
+explicit selection. Automatic alternatives must match and come from the
+selected profile’s directory. Missing motion skips the clip. Capture timing
+that cannot be aligned to the output pictures prevents project creation.
+
+FFmpeg and Gyroflow use a temporary analysis movie to compute synchronization.
+In the editor, apply the published `.gyroflow` project to a mounted DNG
+sequence or PIPE movie with the same frames, order, cadence and geometry.
 
 ### PIPE numerical contract
 
@@ -162,26 +222,12 @@ Vulkan, and mount-backend development files required by your operating system,
 then run:
 
 ```sh
-cargo build --workspace --release --locked
+cargo build --release
 ```
 
-The user-facing executables are written to `target/release/`. Validate the
-workspace with:
-
-```sh
-cargo test --workspace --locked
-```
-
-These commands build the current checked-out source. Ordinary source edits do
-not require regenerating or resealing a distribution manifest, and
-`cargo build --release` is also the normal optimized build used for direct
-testing.
-
-Platform distribution packages are assembled by the maintainer's native-host
-packagers from this public source. Those convenience tools and their selected
-SDK, signing, and output settings are not part of the public application
-source. See `packaging/macos/README.txt` for macOS source-build and runtime
-requirements.
+The user-facing executables are written to `target/release/`. Check the
+workspace with strict Clippy diagnostics using
+`cargo clippy --workspace --all-targets --no-deps -- -D warnings`.
 
 ## Beta limitations
 

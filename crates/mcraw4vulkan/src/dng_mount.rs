@@ -29,23 +29,49 @@ use crate::app_policy::{DngAppBackendPolicy, DngAppPolicy, DngMountPolicy};
 use crate::dng_mount_registry::{DngMountRegistry, DngMountRegistryRecord, canonical_source_path};
 
 const DEFAULT_DNG_MOUNT_WORKER_THREADS: usize = 4;
+
+/// Companion mount processes can start at different times. Keep one private
+/// copy of the admitted bytes until the last pending process has opened it.
+#[derive(Clone, Debug)]
+pub struct DngVignetteSnapshot(std::sync::Arc<tempfile::TempPath>);
+
+impl DngVignetteSnapshot {
+    pub fn stage(profile: &mcraw4vulkan_vignette::CustomVignetteProfile) -> Result<Self> {
+        use std::io::Write;
+        let mut file = tempfile::Builder::new()
+            .prefix("mcraw4vulkan-dng-vignette-")
+            .suffix(".json")
+            .tempfile()
+            .context("could not create temporary DNG vignette profile")?;
+        file.write_all(profile.json_bytes())
+            .context("could not write temporary DNG vignette profile")?;
+        Ok(Self(std::sync::Arc::new(file.into_temp_path())))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl PartialEq for DngVignetteSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for DngVignetteSnapshot {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DngMountRunConfig {
     pub input_paths: Vec<PathBuf>,
     pub backend: DngGenerationBackend,
     pub vignette_mode: DngSinkVignetteMode,
+    pub custom_vignette_map: Option<PathBuf>,
     pub mountpoint_path: PathBuf,
     pub default_mount_location: bool,
     pub cache_frame_capacity: usize,
     pub prefetch_forward_frames: usize,
     pub generation_execution_policy: DngGenerationExecutionPolicy,
     pub worker_threads: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DngUnmountRequest {
-    File { input_path: PathBuf },
-    All,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +209,7 @@ impl DngMountRunConfig {
             input_paths: source_paths,
             backend: dng_backend_from_app_policy(policy.backend),
             vignette_mode: policy.vignette,
+            custom_vignette_map: None,
             mountpoint_path,
             default_mount_location: matches!(policy.mount, DngMountPolicy::AutoTemp),
             cache_frame_capacity: DEFAULT_DNG_CACHE_FRAME_CAPACITY,
@@ -206,6 +233,10 @@ pub fn run_dng_mount_with_registry(
     registry: &DngMountRegistry,
 ) -> Result<()> {
     ensure_default_generation_policy(config.generation_execution_policy)?;
+    let custom_vignette_profile = mcraw4vulkan_vignette::CustomVignetteProfile::admit(
+        config.vignette_mode != DngSinkVignetteMode::None,
+        config.custom_vignette_map.as_deref(),
+    )?;
 
     if config.input_paths.is_empty() {
         bail!("DNG mount requires at least one input file");
@@ -303,6 +334,7 @@ pub fn run_dng_mount_with_registry(
             mount_name: child_mountpoint.folder_name.clone(),
             dng_backend: config.backend,
             dng_vignette_mode: config.vignette_mode,
+            custom_vignette_profile: custom_vignette_profile.clone(),
             dng_generation_execution_policy: config.generation_execution_policy,
             max_cached_dng_frames: config.cache_frame_capacity,
             prefetch_forward_frames: config.prefetch_forward_frames,
@@ -352,6 +384,9 @@ pub fn run_dng_mount_with_registry(
             &child_mountpoint.path,
             &source_path,
         );
+        if let (Some(_), Some(path)) = (&custom_vignette_profile, &config.custom_vignette_map) {
+            eprintln!("DNG custom vignette map: {}", path.display());
+        }
         let mount_start_message =
             format_mount_start_message(&source_path, &config.mountpoint_path, &child_mountpoint);
         for line in mount_start_message.lines() {
@@ -458,11 +493,6 @@ pub fn run_dng_unmount_all_with_adapter(
     Ok(outcome.summary)
 }
 
-pub fn default_mountpoint_for_source(source_path: &Path) -> Result<PathBuf> {
-    let _ = source_path;
-    default_dng_shared_mount_root()
-}
-
 pub fn default_dng_shared_mount_root() -> Result<PathBuf> {
     let home = default_dng_home_env();
     default_dng_shared_mount_root_from_home_env(home.as_deref())
@@ -517,13 +547,6 @@ fn default_dng_shared_mount_root_for_platform(
         bail!("{message}");
     };
     Ok(default_dng_shared_mount_root_from_home(Path::new(home)))
-}
-
-pub fn dng_virtual_names_for_stem(stem: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let mounted_folder = PathBuf::from(stem);
-    let first_dng_path = mounted_folder.join(format!("{stem}_000000.dng"));
-    let audio_path = mounted_folder.join(format!("{stem}.wav"));
-    (mounted_folder, first_dng_path, audio_path)
 }
 
 pub fn ensure_mountpoint_available(mountpoint: &Path) -> Result<()> {

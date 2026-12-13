@@ -12,12 +12,14 @@ use mcraw4vulkan::display_window::{
     DisplayCliSound,
     DisplayCliVignette,
     DisplayCliVsync,
+    DisplayVignetteMap,
     EmbeddedDisplayPreview,
     EmbeddedDisplayPreviewPrepared,
     EmbeddedDisplayPreviewPosition,
     EmbeddedDisplayPreviewProgress,
     EmbeddedDisplayPreviewTarget,
 };
+use mcraw4vulkan::CustomVignetteProfile;
 use mcraw4vulkan_display_sound::{DisplaySoundPlan, DisplaySoundSession};
 use mcraw4vulkan_sdl2_wgpu_surface::{RenderFrameContext, WindowSize};
 
@@ -125,9 +127,23 @@ impl PreviewSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewStartSpec {
     pub source_path: PathBuf,
+    pub custom_vignette: Option<CustomVignetteProfile>,
     pub display_name: String,
     pub settings: PreviewSettings,
     pub sound_enabled: bool,
+}
+
+impl PreviewStartSpec {
+    fn display_config(&self) -> DisplayCliRunConfig {
+        let mut config = self
+            .settings
+            .display_config_with_sound(&self.source_path, self.sound_enabled);
+        config.custom_vignette_map = self
+            .custom_vignette
+            .clone()
+            .map(DisplayVignetteMap::Admitted);
+        config
+    }
 }
 
 struct ActivePreview {
@@ -388,9 +404,7 @@ impl Default for GuiPreview {
 fn spawn_preview_startup_worker(spec: &PreviewStartSpec) -> (Receiver<PreviewStartupResult>, PreviewPreparationCancel) {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let token = std::sync::Arc::clone(&cancel);
-    let config = spec
-        .settings
-        .display_config_with_sound(spec.source_path.clone(), spec.sound_enabled);
+    let config = spec.display_config();
     let sound_enabled = spec.sound_enabled;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -642,6 +656,7 @@ impl GuiPreview {
         &mut self,
         selected: Option<(&Path, &str)>,
         settings: &GuiSettings,
+        custom_vignette: Option<CustomVignetteProfile>,
     ) -> String {
         if self.needs_frame_work() && !matches!(self.state, PreviewState::Starting(_)) {
             return ALREADY_ACTIVE_MESSAGE.to_string();
@@ -655,6 +670,7 @@ impl GuiPreview {
         let preview_settings = PreviewSettings::from_gui(settings);
         let spec = PreviewStartSpec {
             source_path: source_path.to_path_buf(),
+            custom_vignette,
             display_name: display_name.clone(),
             settings: preview_settings,
             sound_enabled: preview_settings.gui_sound_enabled(),

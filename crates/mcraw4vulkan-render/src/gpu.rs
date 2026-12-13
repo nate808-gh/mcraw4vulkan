@@ -1,5 +1,4 @@
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use mcraw4vulkan_core::{BayerPattern, FrameDimensions};
 
@@ -7,24 +6,9 @@ use crate::DisplayRenderError;
 use crate::shader::DISPLAY_RGB_WGSL;
 use crate::stats::PreviewRenderStats;
 
-// This 176-byte host buffer mirrors WGSL Params: twenty scalar words occupy
-// the first 80 bytes, followed by six vec4 rows aligned to 16 bytes.
-const RENDER_PARAMS_BYTE_LEN_USIZE: usize = 176;
+// WGSL Params contains two four-word headers and five aligned rows of floats.
+const RENDER_PARAMS_BYTE_LEN_USIZE: usize = 112;
 const RENDER_PARAMS_BYTE_LEN: u64 = RENDER_PARAMS_BYTE_LEN_USIZE as u64;
-const P999_HISTOGRAM_WORKGROUP_THREADS: u64 = 256;
-const P999_HISTOGRAM_DEFAULT_BINS: u32 = 65_536;
-const P999_HISTOGRAM_STATS_WORDS: u64 = 1;
-const P999_HISTOGRAM_LUMA_MIN: f32 = 0.0;
-const P999_HISTOGRAM_LUMA_MAX: f32 = 8.0;
-const P999_TARGET_PERCENTILE: f32 = 0.999;
-const P999_TARGET_OUTPUT_LUMA: f32 = 0.96;
-const P999_MIN_SCALE: f32 = 1.0 / 64.0;
-const P999_MAX_SCALE: f32 = 8.0;
-const P999_EPS: f32 = 1.0e-6;
-const VIG_MINUS_HALF_EV_SCALE: f32 = std::f32::consts::FRAC_1_SQRT_2;
-const DISPLAY_VIG_DESAT_START_SCALE: f32 = 0.50;
-const DISPLAY_VIG_DESAT_END_SCALE: f32 = 1.00;
-const DISPLAY_VIG_DESAT_STRENGTH: f32 = 0.60;
 const IDENTITY_3X3: [f64; 9] = [
     1.0, 0.0, 0.0, //
     0.0, 1.0, 0.0, //
@@ -40,253 +24,6 @@ const BRADFORD_D50_TO_D65: [f64; 9] = [
     -0.0282895, 1.0099416, 0.0210077, //
     0.0122982, -0.0204830, 1.3299098,
 ];
-
-/// Display-only tone policy used by the live preview histogram path.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DisplayRgbTonePolicy {
-    pub no_vig_extra_ev: f32,
-    pub vig_extra_ev: f32,
-    pub vig_extra_scale: f32,
-}
-
-impl DisplayRgbTonePolicy {
-    pub const fn canonical() -> Self {
-        Self {
-            no_vig_extra_ev: 0.0,
-            vig_extra_ev: -0.5,
-            vig_extra_scale: VIG_MINUS_HALF_EV_SCALE,
-        }
-    }
-
-    pub fn extra_scale(self, vignette_enabled: bool) -> f32 {
-        if vignette_enabled {
-            self.vig_extra_scale
-        } else {
-            1.0
-        }
-    }
-
-    pub fn render_guard(self, highlight_luma: f32) -> GpuRgbSinkGuard {
-        GpuRgbSinkGuard {
-            mode: GpuRgbSinkGuardMode::RbSumLimit,
-            highlight_luma,
-            r_ratio: 0.0,
-            b_ratio: 0.0,
-        }
-    }
-
-    pub fn highlight_desat(
-        self,
-        vignette_enabled: bool,
-        luma_p999: f32,
-        final_scale: f32,
-    ) -> GpuRgbSinkHighlightDesat {
-        if !vignette_enabled {
-            return GpuRgbSinkHighlightDesat::default();
-        }
-        let threshold = (luma_p999 * final_scale).max(0.0);
-        GpuRgbSinkHighlightDesat {
-            enabled: true,
-            start_luma: threshold * DISPLAY_VIG_DESAT_START_SCALE,
-            end_luma: threshold * DISPLAY_VIG_DESAT_END_SCALE,
-            strength: DISPLAY_VIG_DESAT_STRENGTH,
-        }
-    }
-
-    pub fn vig_desat_start_scale(self) -> f32 {
-        DISPLAY_VIG_DESAT_START_SCALE
-    }
-
-    pub fn vig_desat_end_scale(self) -> f32 {
-        DISPLAY_VIG_DESAT_END_SCALE
-    }
-
-    pub fn vig_desat_strength(self) -> f32 {
-        DISPLAY_VIG_DESAT_STRENGTH
-    }
-}
-
-impl Default for DisplayRgbTonePolicy {
-    fn default() -> Self {
-        Self::canonical()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GpuP999HistogramConfig {
-    pub bin_count: u32,
-    pub luma_min: f32,
-    pub luma_max: f32,
-    pub target_percentile: f32,
-    pub target_output_luma: f32,
-    pub min_scale: f32,
-    pub max_scale: f32,
-}
-
-impl GpuP999HistogramConfig {
-    pub const fn canonical() -> Self {
-        Self {
-            bin_count: P999_HISTOGRAM_DEFAULT_BINS,
-            luma_min: P999_HISTOGRAM_LUMA_MIN,
-            luma_max: P999_HISTOGRAM_LUMA_MAX,
-            target_percentile: P999_TARGET_PERCENTILE,
-            target_output_luma: P999_TARGET_OUTPUT_LUMA,
-            min_scale: P999_MIN_SCALE,
-            max_scale: P999_MAX_SCALE,
-        }
-    }
-
-    pub fn validate(self) -> Result<(), DisplayRenderError> {
-        if self.bin_count == 0 {
-            return Err(DisplayRenderError::InvalidParams(
-                "p999 histogram bin count must be greater than zero".to_string(),
-            ));
-        }
-        if !self.luma_min.is_finite()
-            || !self.luma_max.is_finite()
-            || self.luma_max <= self.luma_min
-        {
-            return Err(DisplayRenderError::InvalidParams(
-                "p999 histogram luma range must be finite and increasing".to_string(),
-            ));
-        }
-        if !self.target_percentile.is_finite()
-            || self.target_percentile <= 0.0
-            || self.target_percentile > 1.0
-        {
-            return Err(DisplayRenderError::InvalidParams(
-                "p999 histogram percentile must be in (0, 1]".to_string(),
-            ));
-        }
-        if !self.target_output_luma.is_finite() || self.target_output_luma <= 0.0 {
-            return Err(DisplayRenderError::InvalidParams(
-                "p999 target output luma must be finite and positive".to_string(),
-            ));
-        }
-        if !self.min_scale.is_finite()
-            || !self.max_scale.is_finite()
-            || self.min_scale <= 0.0
-            || self.max_scale < self.min_scale
-        {
-            return Err(DisplayRenderError::InvalidParams(
-                "p999 scale range must be finite and increasing".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn histogram_readback_bytes(self) -> Result<usize, DisplayRenderError> {
-        let bin_bytes = u64::from(self.bin_count).checked_mul(4).ok_or_else(|| {
-            DisplayRenderError::InvalidParams("p999 bin byte count overflow".into())
-        })?;
-        let stats_bytes = P999_HISTOGRAM_STATS_WORDS.checked_mul(4).ok_or_else(|| {
-            DisplayRenderError::InvalidParams("p999 stats byte count overflow".into())
-        })?;
-        usize::try_from(bin_bytes + stats_bytes).map_err(|_| {
-            DisplayRenderError::InvalidParams("p999 readback byte count does not fit usize".into())
-        })
-    }
-}
-
-impl Default for GpuP999HistogramConfig {
-    fn default() -> Self {
-        Self::canonical()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GpuP999HistogramResult {
-    pub luma_p999: f32,
-    pub scale_p999: f32,
-    pub final_scale: f32,
-    pub total_samples: u32,
-    pub overflow_count: u32,
-    pub max_luma_observed: f32,
-    pub histogram_bins: u32,
-    pub readback_bytes: usize,
-}
-
-pub fn p999_scale_for_luma(luma_p999: f32, config: GpuP999HistogramConfig) -> f32 {
-    let denom = luma_p999.max(P999_EPS);
-    (config.target_output_luma / denom).clamp(config.min_scale, config.max_scale)
-}
-
-pub fn apply_rb_sum_guard_rgb(rgb: [f32; 3]) -> [f32; 3] {
-    let rb_sum = rgb[0].max(0.0) + rgb[2].max(0.0);
-    let limit = 2.0 * rgb[1].max(0.0);
-    if rb_sum > limit && rb_sum > P999_EPS {
-        let scale = limit / rb_sum;
-        [rgb[0].max(0.0) * scale, rgb[1], rgb[2].max(0.0) * scale]
-    } else {
-        rgb
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GpuRgbSinkGuardMode {
-    #[default]
-    None,
-    RbSumLimit,
-}
-
-impl GpuRgbSinkGuardMode {
-    fn shader_value(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::RbSumLimit => 1,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GpuRgbSinkGuard {
-    pub mode: GpuRgbSinkGuardMode,
-    pub highlight_luma: f32,
-    pub r_ratio: f32,
-    pub b_ratio: f32,
-}
-
-impl GpuRgbSinkGuard {
-    pub fn none() -> Self {
-        Self::default()
-    }
-}
-
-impl Default for GpuRgbSinkGuard {
-    fn default() -> Self {
-        Self {
-            mode: GpuRgbSinkGuardMode::None,
-            highlight_luma: 0.0,
-            r_ratio: 0.0,
-            b_ratio: 0.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GpuRgbSinkHighlightDesat {
-    pub enabled: bool,
-    pub start_luma: f32,
-    pub end_luma: f32,
-    pub strength: f32,
-}
-
-impl GpuRgbSinkHighlightDesat {
-    pub fn none() -> Self {
-        Self::default()
-    }
-}
-
-impl Default for GpuRgbSinkHighlightDesat {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            start_luma: 0.0,
-            end_luma: 0.0,
-            strength: 0.0,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PreviewTextureFormat {
@@ -328,10 +65,6 @@ impl PreviewTextureFormat {
 
     pub fn bytes_per_pixel(self) -> u64 {
         4
-    }
-
-    pub fn is_srgb(self) -> bool {
-        matches!(self, Self::Rgba8UnormSrgb | Self::Bgra8UnormSrgb)
     }
 
     fn supports_compute_storage_write(self) -> bool {
@@ -411,104 +144,45 @@ impl PreviewScaleMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RenderInputCorrection {
-    None,
-    MotionCamCompatiblePixelDomainV1,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RenderHighlightPolicy {
-    None,
-    HuePreservingRolloff,
-}
-
+/// Black-subtracted, spatially corrected codes use a different white from source RAW
+/// and retain headroom above that white until after reconstruction and white balance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderSampleDomain {
-    pub nominal_white_level: f32,
-    pub sample_limit: f32,
-    pub correction: RenderInputCorrection,
-    pub highlight_policy: RenderHighlightPolicy,
+    white_level: f32,
+    sample_limit: f32,
+    corrected: bool,
 }
 
 impl RenderSampleDomain {
-    pub fn raw(white_level: f32) -> Self {
+    pub const fn raw(white_level: f32) -> Self {
         Self {
-            nominal_white_level: white_level,
+            white_level,
             sample_limit: white_level,
-            correction: RenderInputCorrection::None,
-            highlight_policy: RenderHighlightPolicy::None,
+            corrected: false,
         }
     }
 
-    pub fn motioncam_compatible_pixel_v1(nominal_white_level: f32) -> Self {
+    pub const fn corrected(corrected_white: f32, sample_limit: f32) -> Self {
         Self {
-            nominal_white_level,
-            sample_limit: motioncam_pixel_v1_display_sample_limit(nominal_white_level),
-            correction: RenderInputCorrection::MotionCamCompatiblePixelDomainV1,
-            highlight_policy: RenderHighlightPolicy::HuePreservingRolloff,
+            white_level: corrected_white,
+            sample_limit,
+            corrected: true,
         }
     }
 
-    fn validate(self, preview_white_level: f32) -> Result<(), DisplayRenderError> {
-        if !self.nominal_white_level.is_finite() || self.nominal_white_level <= 0.0 {
+    fn validate(self) -> Result<(), DisplayRenderError> {
+        if !self.white_level.is_finite() || self.white_level <= 0.0 {
             return Err(DisplayRenderError::InvalidParams(
-                "preview nominal white level must be finite and positive".to_string(),
+                "preview white level must be finite and positive".to_string(),
             ));
         }
-        if !self.sample_limit.is_finite() || self.sample_limit <= 0.0 {
+        if !self.sample_limit.is_finite() || self.sample_limit < self.white_level {
             return Err(DisplayRenderError::InvalidParams(
-                "preview sample limit must be finite and positive".to_string(),
+                "preview sample limit must be finite and at least the white level".to_string(),
             ));
-        }
-        if self.sample_limit + f32::EPSILON < self.nominal_white_level {
-            return Err(DisplayRenderError::InvalidParams(
-                "preview sample limit must be at least nominal white level".to_string(),
-            ));
-        }
-        if (self.nominal_white_level - preview_white_level).abs() > 0.5 {
-            return Err(DisplayRenderError::InvalidParams(format!(
-                "preview sample-domain nominal white {} does not match preview white level {}",
-                self.nominal_white_level, preview_white_level
-            )));
         }
         Ok(())
     }
-
-    fn preview_highlight_mode(self) -> u32 {
-        match (self.correction, self.highlight_policy) {
-            (
-                RenderInputCorrection::MotionCamCompatiblePixelDomainV1,
-                RenderHighlightPolicy::HuePreservingRolloff,
-            ) => 1,
-            _ => 0,
-        }
-    }
-
-    fn sample_limit_word(self) -> u32 {
-        self.sample_limit.round().clamp(0.0, u32::MAX as f32) as u32
-    }
-}
-
-pub fn motioncam_pixel_v1_display_sample_limit(nominal_white_level: f32) -> f32 {
-    (nominal_white_level * 4.0 + 3.0).clamp(nominal_white_level.max(1.0), f32::from(u16::MAX))
-}
-
-pub fn hue_preserving_highlight_rolloff(rgb: [f32; 3]) -> [f32; 3] {
-    let non_negative = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
-    let max_channel = non_negative
-        .iter()
-        .copied()
-        .fold(0.0_f32, |acc, value| acc.max(value));
-    if max_channel <= 1.0 {
-        return non_negative;
-    }
-    let scale = 1.0 / max_channel;
-    [
-        non_negative[0] * scale,
-        non_negative[1] * scale,
-        non_negative[2] * scale,
-    ]
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -676,252 +350,10 @@ struct CameraToXyzSelection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GpuP999HistogramParams {
-    pub dimensions: FrameDimensions,
-    pub bayer_pattern: BayerPattern,
-    pub source_bits: u16,
-    pub black_level: [f32; 4],
-    pub white_level: f32,
-    pub sample_limit: f32,
-    pub color: GpuRenderColorParams,
-}
-
-impl GpuP999HistogramParams {
-    fn validate(self) -> Result<usize, DisplayRenderError> {
-        if self.dimensions.width == 0 || self.dimensions.height == 0 {
-            return Err(DisplayRenderError::InvalidDimensions {
-                dimensions: self.dimensions,
-            });
-        }
-        let pixel_count =
-            self.dimensions
-                .pixel_count()
-                .ok_or(DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: self.dimensions,
-                })?;
-        if pixel_count % 2 != 0 {
-            return Err(DisplayRenderError::OddPixelCount { pixel_count });
-        }
-        if !self.white_level.is_finite() || self.white_level <= 0.0 {
-            return Err(DisplayRenderError::InvalidParams(
-                "white level must be finite and positive".to_string(),
-            ));
-        }
-        if !self.sample_limit.is_finite() || self.sample_limit <= 0.0 {
-            return Err(DisplayRenderError::InvalidParams(
-                "render sample limit must be finite and positive".to_string(),
-            ));
-        }
-        if self.sample_limit + f32::EPSILON < self.white_level {
-            return Err(DisplayRenderError::InvalidParams(
-                "render sample limit must be at least white level".to_string(),
-            ));
-        }
-        for (index, value) in self.black_level.into_iter().enumerate() {
-            if !value.is_finite() || value < 0.0 {
-                return Err(DisplayRenderError::InvalidParams(format!(
-                    "black level {index} must be finite and non-negative"
-                )));
-            }
-        }
-        for (index, value) in self.color.white_balance_rgb.into_iter().enumerate() {
-            if !value.is_finite() || value < 0.0 {
-                return Err(DisplayRenderError::InvalidParams(format!(
-                    "white balance component {index} must be finite and non-negative"
-                )));
-            }
-        }
-        for (index, value) in self.color.camera_to_srgb.into_iter().enumerate() {
-            if !value.is_finite() {
-                return Err(DisplayRenderError::InvalidParams(format!(
-                    "camera to sRGB matrix component {index} must be finite"
-                )));
-            }
-        }
-        if self.color.mode != GpuRenderColorMode::MetadataSrgb {
-            return Err(DisplayRenderError::InvalidParams(
-                "display p999 histogram requires metadata-srgb color mode".to_string(),
-            ));
-        }
-        Ok(pixel_count)
-    }
-
-    fn to_uniform_bytes(
-        self,
-        pixel_count: usize,
-        dispatch_groups_x: u64,
-    ) -> Result<[u8; RENDER_PARAMS_BYTE_LEN_USIZE], DisplayRenderError> {
-        let mut bytes = [0u8; RENDER_PARAMS_BYTE_LEN_USIZE];
-        let visible_bytes = u64::try_from(pixel_count)
-            .ok()
-            .and_then(|pixels| pixels.checked_mul(6))
-            .ok_or(DisplayRenderError::OutputByteCountOverflow {
-                dimensions: self.dimensions,
-            })?;
-        let aligned_word_count = align_to_copy_bytes(visible_bytes) / 4;
-        let words = [
-            self.dimensions.width,
-            self.dimensions.height,
-            u32::try_from(pixel_count).map_err(|_| {
-                DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: self.dimensions,
-                }
-            })?,
-            u32::try_from(aligned_word_count).map_err(|_| {
-                DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: self.dimensions,
-                }
-            })?,
-            0,
-            bayer_pattern_to_shader_value(self.bayer_pattern),
-            u32::from(self.source_bits),
-            u32::try_from(dispatch_groups_x).map_err(|_| {
-                DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: self.dimensions,
-                }
-            })?,
-            u32::try_from(pixel_count).map_err(|_| {
-                DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: self.dimensions,
-                }
-            })?,
-            self.color.mode.shader_value(),
-            u32::from(self.color.apply_srgb_transfer),
-            1 | (2 << 8),
-        ];
-        for (index, word) in words.into_iter().enumerate() {
-            bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
-        }
-
-        let floats = [
-            self.black_level[0],
-            self.black_level[1],
-            self.black_level[2],
-            self.black_level[3],
-            self.white_level,
-            self.color.white_balance_rgb[0],
-            self.color.white_balance_rgb[1],
-            self.color.white_balance_rgb[2],
-            self.color.camera_to_srgb[0],
-            self.color.camera_to_srgb[1],
-            self.color.camera_to_srgb[2],
-            self.sample_limit,
-            self.color.camera_to_srgb[3],
-            self.color.camera_to_srgb[4],
-            self.color.camera_to_srgb[5],
-            0.0,
-            self.color.camera_to_srgb[6],
-            self.color.camera_to_srgb[7],
-            self.color.camera_to_srgb[8],
-            0.0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ];
-        for (index, value) in floats.into_iter().enumerate() {
-            let byte_index = 48 + index * 4;
-            bytes[byte_index..byte_index + 4].copy_from_slice(&value.to_le_bytes());
-        }
-
-        Ok(bytes)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PreviewRgbSinkPolicy {
-    pub rgb_sink_tone_scale: f32,
-    pub rgb_sink_guard: GpuRgbSinkGuard,
-    pub rgb_sink_desat: GpuRgbSinkHighlightDesat,
-}
-
-impl PreviewRgbSinkPolicy {
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    fn validate(self, color_mode: GpuRenderColorMode) -> Result<(), DisplayRenderError> {
-        if !self.rgb_sink_tone_scale.is_finite() || self.rgb_sink_tone_scale < 0.0 {
-            return Err(DisplayRenderError::InvalidParams(
-                "preview RGB sink tone scale must be finite and non-negative".to_string(),
-            ));
-        }
-        if self.rgb_sink_guard.mode != GpuRgbSinkGuardMode::None {
-            if color_mode != GpuRenderColorMode::MetadataSrgb {
-                return Err(DisplayRenderError::InvalidParams(
-                    "preview RGB sink guard requires metadata-srgb color mode".to_string(),
-                ));
-            }
-            for (label, value) in [
-                ("highlight luma", self.rgb_sink_guard.highlight_luma),
-                ("red ratio", self.rgb_sink_guard.r_ratio),
-                ("blue ratio", self.rgb_sink_guard.b_ratio),
-            ] {
-                if !value.is_finite() || value < 0.0 {
-                    return Err(DisplayRenderError::InvalidParams(format!(
-                        "preview RGB sink guard {label} must be finite and non-negative"
-                    )));
-                }
-            }
-        }
-        if self.rgb_sink_desat.enabled {
-            if color_mode != GpuRenderColorMode::MetadataSrgb {
-                return Err(DisplayRenderError::InvalidParams(
-                    "preview RGB sink highlight desat requires metadata-srgb color mode"
-                        .to_string(),
-                ));
-            }
-            for (label, value) in [
-                ("start luma", self.rgb_sink_desat.start_luma),
-                ("end luma", self.rgb_sink_desat.end_luma),
-                ("strength", self.rgb_sink_desat.strength),
-            ] {
-                if !value.is_finite() || value < 0.0 {
-                    return Err(DisplayRenderError::InvalidParams(format!(
-                        "preview RGB sink highlight desat {label} must be finite and non-negative"
-                    )));
-                }
-            }
-            if self.rgb_sink_desat.end_luma + f32::EPSILON < self.rgb_sink_desat.start_luma {
-                return Err(DisplayRenderError::InvalidParams(
-                    "preview RGB sink highlight desat end luma must be >= start luma".to_string(),
-                ));
-            }
-            if self.rgb_sink_desat.strength > 1.0 {
-                return Err(DisplayRenderError::InvalidParams(
-                    "preview RGB sink highlight desat strength must be <= 1".to_string(),
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Default for PreviewRgbSinkPolicy {
-    fn default() -> Self {
-        Self {
-            rgb_sink_tone_scale: 1.0,
-            rgb_sink_guard: GpuRgbSinkGuard::none(),
-            rgb_sink_desat: GpuRgbSinkHighlightDesat::none(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewRenderConfig {
     pub dimensions: FrameDimensions,
     pub bayer_pattern: BayerPattern,
-    pub source_bits: u16,
     pub black_level: [f32; 4],
-    pub white_level: f32,
     pub sample_domain: RenderSampleDomain,
     pub color: GpuRenderColorParams,
     pub texture_format: PreviewTextureFormat,
@@ -934,10 +366,7 @@ impl PreviewRenderConfig {
         self.scale_mode.resolve(self.dimensions)
     }
 
-    fn validate_with_rgb_sink_policy(
-        self,
-        rgb_sink_policy: PreviewRgbSinkPolicy,
-    ) -> Result<PreviewRenderOutputInfo, DisplayRenderError> {
+    fn validate(self) -> Result<PreviewRenderOutputInfo, DisplayRenderError> {
         if self.dimensions.width == 0 || self.dimensions.height == 0 {
             return Err(DisplayRenderError::InvalidDimensions {
                 dimensions: self.dimensions,
@@ -949,12 +378,7 @@ impl PreviewRenderConfig {
                 self.texture_format.label()
             )));
         }
-        if !self.white_level.is_finite() || self.white_level <= 0.0 {
-            return Err(DisplayRenderError::InvalidParams(
-                "white level must be finite and positive".to_string(),
-            ));
-        }
-        self.sample_domain.validate(self.white_level)?;
+        self.sample_domain.validate()?;
         for (index, value) in self.black_level.into_iter().enumerate() {
             if !value.is_finite() || value < 0.0 {
                 return Err(DisplayRenderError::InvalidParams(format!(
@@ -976,13 +400,17 @@ impl PreviewRenderConfig {
                 )));
             }
         }
-        rgb_sink_policy.validate(self.color.mode)?;
         let input_pixel_count =
             self.dimensions
                 .pixel_count()
                 .ok_or(DisplayRenderError::OutputByteCountOverflow {
                     dimensions: self.dimensions,
                 })?;
+        u32::try_from(input_pixel_count).map_err(|_| {
+            DisplayRenderError::OutputByteCountOverflow {
+                dimensions: self.dimensions,
+            }
+        })?;
         let output_dimensions = self.output_dimensions()?;
         let output_pixel_count =
             output_dimensions
@@ -1014,78 +442,50 @@ impl PreviewRenderConfig {
         self.color.apply_srgb_transfer && self.transfer_mode.applies_shader_srgb()
     }
 
-    fn to_uniform_bytes_with_rgb_sink_policy(
-        self,
-        info: PreviewRenderOutputInfo,
-        rgb_sink_policy: PreviewRgbSinkPolicy,
-    ) -> Result<[u8; RENDER_PARAMS_BYTE_LEN_USIZE], DisplayRenderError> {
+    fn to_uniform_bytes(self, info: PreviewRenderOutputInfo) -> [u8; RENDER_PARAMS_BYTE_LEN_USIZE] {
         let mut bytes = [0u8; RENDER_PARAMS_BYTE_LEN_USIZE];
         let words = [
             self.dimensions.width,
             self.dimensions.height,
-            u32::try_from(info.input_pixel_count).map_err(|_| {
-                DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: self.dimensions,
-                }
-            })?,
             info.output_dimensions.width,
-            0,
+            info.output_dimensions.height,
             bayer_pattern_to_shader_value(self.bayer_pattern),
-            u32::from(self.source_bits),
-            self.sample_domain.preview_highlight_mode(),
-            self.sample_domain.sample_limit_word(),
             self.color.mode.shader_value(),
             u32::from(self.shader_applies_srgb_transfer()),
-            info.output_dimensions.height,
+            u32::from(self.sample_domain.corrected),
         ];
         for (index, word) in words.into_iter().enumerate() {
             bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }
-
+        let matrix = self.color.camera_to_srgb;
+        let wb = self.color.white_balance_rgb;
         let floats = [
             self.black_level[0],
             self.black_level[1],
             self.black_level[2],
             self.black_level[3],
-            self.white_level,
-            self.color.white_balance_rgb[0],
-            self.color.white_balance_rgb[1],
-            self.color.white_balance_rgb[2],
-            self.color.camera_to_srgb[0],
-            self.color.camera_to_srgb[1],
-            self.color.camera_to_srgb[2],
+            wb[0],
+            wb[1],
+            wb[2],
+            self.sample_domain.white_level,
+            matrix[0],
+            matrix[1],
+            matrix[2],
+            self.sample_domain.sample_limit,
+            matrix[3],
+            matrix[4],
+            matrix[5],
             0.0,
-            self.color.camera_to_srgb[3],
-            self.color.camera_to_srgb[4],
-            self.color.camera_to_srgb[5],
+            matrix[6],
+            matrix[7],
+            matrix[8],
             0.0,
-            self.color.camera_to_srgb[6],
-            self.color.camera_to_srgb[7],
-            self.color.camera_to_srgb[8],
-            0.0,
-            rgb_sink_policy.rgb_sink_tone_scale,
-            0.0,
-            0.0,
-            0.0,
-            rgb_sink_policy.rgb_sink_guard.mode.shader_value() as f32,
-            rgb_sink_policy.rgb_sink_guard.highlight_luma,
-            rgb_sink_policy.rgb_sink_guard.r_ratio,
-            rgb_sink_policy.rgb_sink_guard.b_ratio,
-            if rgb_sink_policy.rgb_sink_desat.enabled {
-                1.0
-            } else {
-                0.0
-            },
-            rgb_sink_policy.rgb_sink_desat.start_luma,
-            rgb_sink_policy.rgb_sink_desat.end_luma,
-            rgb_sink_policy.rgb_sink_desat.strength,
         ];
         for (index, value) in floats.into_iter().enumerate() {
-            let byte_index = 48 + index * 4;
-            bytes[byte_index..byte_index + 4].copy_from_slice(&value.to_le_bytes());
+            let start = 32 + index * 4;
+            bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
         }
-
-        Ok(bytes)
+        bytes
     }
 }
 
@@ -1105,270 +505,6 @@ pub struct PreviewRenderOutputInfo {
 pub struct GpuPreviewRenderEncodeOutput {
     pub info: PreviewRenderOutputInfo,
     pub stats: PreviewRenderStats,
-}
-
-pub struct GpuP999HistogramInput<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub input_buffer: &'a wgpu::Buffer,
-    pub input_buffer_bytes: u64,
-    pub params: GpuP999HistogramParams,
-    pub config: GpuP999HistogramConfig,
-    pub extra_scale: f32,
-}
-
-/// Display-only p99.9 luminance histogram stage used by live preview tone
-/// policy. It owns no rawvideo output or full-frame RGB readback path.
-pub struct GpuDisplayP999Histogram {
-    p999_histogram_pipeline: wgpu::ComputePipeline,
-    p999_histogram_bind_group_layout: wgpu::BindGroupLayout,
-    params_buffer: Option<GpuSizedBuffer>,
-    p999_histogram_buffer: Option<GpuSizedBuffer>,
-    p999_histogram_readback_buffer: Option<GpuSizedBuffer>,
-    max_storage_buffer_binding_size: u64,
-    min_storage_buffer_offset_alignment: u64,
-    max_compute_workgroups_per_dimension: u64,
-}
-
-impl GpuDisplayP999Histogram {
-    pub fn new(device: &wgpu::Device) -> Result<Self, DisplayRenderError> {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mcraw4vulkan display RGB shader"),
-            source: wgpu::ShaderSource::Wgsl(DISPLAY_RGB_WGSL.into()),
-        });
-        let p999_histogram_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("mcraw4vulkan display p999 luminance histogram pipeline"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("p999_histogram_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-        let p999_histogram_bind_group_layout = p999_histogram_pipeline.get_bind_group_layout(0);
-
-        let limits = device.limits();
-
-        Ok(Self {
-            p999_histogram_pipeline,
-            p999_histogram_bind_group_layout,
-            params_buffer: None,
-            p999_histogram_buffer: None,
-            p999_histogram_readback_buffer: None,
-            max_storage_buffer_binding_size: u64::from(limits.max_storage_buffer_binding_size),
-            min_storage_buffer_offset_alignment: u64::from(
-                limits.min_storage_buffer_offset_alignment.max(1),
-            ),
-            max_compute_workgroups_per_dimension: u64::from(
-                limits.max_compute_workgroups_per_dimension.max(1),
-            ),
-        })
-    }
-
-    pub fn compute_p999_luminance_histogram(
-        &mut self,
-        input: GpuP999HistogramInput<'_>,
-    ) -> Result<GpuP999HistogramResult, DisplayRenderError> {
-        let GpuP999HistogramInput {
-            device,
-            queue,
-            input_buffer,
-            input_buffer_bytes,
-            params,
-            config,
-            extra_scale,
-        } = input;
-
-        config.validate()?;
-        if !extra_scale.is_finite() || extra_scale < 0.0 {
-            return Err(DisplayRenderError::InvalidParams(
-                "p999 extra exposure scale must be finite and non-negative".to_string(),
-            ));
-        }
-        if (config.luma_min - P999_HISTOGRAM_LUMA_MIN).abs() > f32::EPSILON
-            || (config.luma_max - P999_HISTOGRAM_LUMA_MAX).abs() > f32::EPSILON
-        {
-            return Err(DisplayRenderError::InvalidParams(
-                "p999 histogram shader currently requires the canonical 0..8 luma range"
-                    .to_string(),
-            ));
-        }
-        let pixel_count = params.validate()?;
-        let required_input_bytes = packed_u16_input_byte_len(pixel_count)?;
-        if input_buffer_bytes < required_input_bytes {
-            return Err(DisplayRenderError::GpuBufferSizeMismatch {
-                buffer: "packed Bayer u16 p999 histogram input",
-                required_bytes: required_input_bytes,
-                actual_bytes: input_buffer_bytes,
-            });
-        }
-        if required_input_bytes > self.max_storage_buffer_binding_size {
-            return Err(DisplayRenderError::Gpu(format!(
-                "packed Bayer p999 histogram input binding requires {required_input_bytes} bytes, exceeding max_storage_buffer_binding_size={}",
-                self.max_storage_buffer_binding_size
-            )));
-        }
-
-        let bin_bytes = u64::from(config.bin_count).checked_mul(4).ok_or_else(|| {
-            DisplayRenderError::InvalidParams("p999 histogram bin byte count overflow".to_string())
-        })?;
-        let stats_offset = align_to(bin_bytes, self.min_storage_buffer_offset_alignment.max(4));
-        let stats_bytes = P999_HISTOGRAM_STATS_WORDS.checked_mul(4).ok_or_else(|| {
-            DisplayRenderError::InvalidParams(
-                "p999 histogram stats byte count overflow".to_string(),
-            )
-        })?;
-        let histogram_readback_bytes = stats_offset.checked_add(stats_bytes).ok_or_else(|| {
-            DisplayRenderError::InvalidParams(
-                "p999 histogram readback byte count overflow".to_string(),
-            )
-        })?;
-        let readback_bytes_usize = usize::try_from(histogram_readback_bytes).map_err(|_| {
-            DisplayRenderError::InvalidParams(
-                "p999 histogram readback byte count does not fit usize".to_string(),
-            )
-        })?;
-        if histogram_readback_bytes > self.max_storage_buffer_binding_size {
-            return Err(DisplayRenderError::Gpu(format!(
-                "p999 histogram binding requires {histogram_readback_bytes} bytes, exceeding max_storage_buffer_binding_size={}",
-                self.max_storage_buffer_binding_size
-            )));
-        }
-
-        ensure_sized_buffer(
-            device,
-            &mut self.params_buffer,
-            "mcraw4vulkan display p999 histogram params",
-            RENDER_PARAMS_BYTE_LEN,
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
-        ensure_sized_buffer(
-            device,
-            &mut self.p999_histogram_buffer,
-            "mcraw4vulkan display p999 luminance histogram",
-            histogram_readback_bytes,
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-        );
-        ensure_sized_buffer(
-            device,
-            &mut self.p999_histogram_readback_buffer,
-            "mcraw4vulkan display p999 luminance histogram readback",
-            histogram_readback_bytes,
-            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        );
-
-        let params_buffer = &self
-            .params_buffer
-            .as_ref()
-            .expect("render params buffer was just ensured")
-            .buffer;
-        let histogram_buffer = &self
-            .p999_histogram_buffer
-            .as_ref()
-            .expect("p999 histogram buffer was just ensured")
-            .buffer;
-        let histogram_readback_buffer = &self
-            .p999_histogram_readback_buffer
-            .as_ref()
-            .expect("p999 histogram readback buffer was just ensured")
-            .buffer;
-
-        let total_workgroups = u64::try_from(pixel_count)
-            .map_err(|_| DisplayRenderError::OutputByteCountOverflow {
-                dimensions: params.dimensions,
-            })?
-            .div_ceil(P999_HISTOGRAM_WORKGROUP_THREADS);
-        let dispatch_x = total_workgroups
-            .min(self.max_compute_workgroups_per_dimension)
-            .max(1);
-        let dispatch_y = total_workgroups.div_ceil(dispatch_x).max(1);
-        let uniform_bytes = params.to_uniform_bytes(pixel_count, dispatch_x)?;
-        queue.write_buffer(params_buffer, 0, &uniform_bytes);
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("mcraw4vulkan display p999 luminance histogram bind group"),
-            layout: &self.p999_histogram_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer_binding(input_buffer, 0, required_input_bytes)?,
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: buffer_binding(params_buffer, 0, RENDER_PARAMS_BYTE_LEN)?,
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: buffer_binding(histogram_buffer, 0, bin_bytes)?,
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: buffer_binding(histogram_buffer, stats_offset, stats_bytes)?,
-                },
-            ],
-        });
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("mcraw4vulkan display p999 luminance histogram encoder"),
-        });
-        encoder.clear_buffer(histogram_buffer, 0, Some(histogram_readback_bytes));
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("mcraw4vulkan display p999 luminance histogram compute pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.p999_histogram_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let workgroups_x = u32::try_from(dispatch_x).map_err(|_| {
-                DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: params.dimensions,
-                }
-            })?;
-            let workgroups_y = u32::try_from(dispatch_y).map_err(|_| {
-                DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: params.dimensions,
-                }
-            })?;
-            if dispatch_y > self.max_compute_workgroups_per_dimension {
-                return Err(DisplayRenderError::OutputByteCountOverflow {
-                    dimensions: params.dimensions,
-                });
-            }
-            pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
-        }
-        encoder.copy_buffer_to_buffer(
-            histogram_buffer,
-            0,
-            histogram_readback_buffer,
-            0,
-            histogram_readback_bytes,
-        );
-        let submission_index = queue.submit(Some(encoder.finish()));
-
-        let readback_slice = histogram_readback_buffer.slice(0..histogram_readback_bytes);
-        let (sender, receiver) = mpsc::channel();
-        readback_slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        device.poll(wgpu::Maintain::wait_for(submission_index));
-        let map_result = receiver
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|error| DisplayRenderError::MapFailed(error.to_string()))?;
-        map_result.map_err(|error| DisplayRenderError::MapFailed(format!("{error:?}")))?;
-
-        let mapped = readback_slice.get_mapped_range();
-        let result = p999_histogram_result_from_mapped(
-            &mapped[..readback_bytes_usize],
-            config,
-            stats_offset,
-            extra_scale,
-        )?;
-        drop(mapped);
-        histogram_readback_buffer.unmap();
-        Ok(result)
-    }
 }
 
 pub struct GpuPreviewTextureRenderer {
@@ -1411,29 +547,7 @@ impl GpuPreviewTextureRenderer {
         input_buffer_bytes: u64,
         config: PreviewRenderConfig,
     ) -> Result<GpuPreviewRenderEncodeOutput, DisplayRenderError> {
-        self.encode_render_to_texture_with_rgb_sink_policy(
-            device,
-            queue,
-            encoder,
-            input_buffer,
-            input_buffer_bytes,
-            config,
-            PreviewRgbSinkPolicy::default(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_render_to_texture_with_rgb_sink_policy(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        input_buffer: &wgpu::Buffer,
-        input_buffer_bytes: u64,
-        config: PreviewRenderConfig,
-        rgb_sink_policy: PreviewRgbSinkPolicy,
-    ) -> Result<GpuPreviewRenderEncodeOutput, DisplayRenderError> {
-        let info = config.validate_with_rgb_sink_policy(rgb_sink_policy)?;
+        let info = config.validate()?;
         let required_input_bytes = packed_u16_input_byte_len(info.input_pixel_count)?;
         if input_buffer_bytes < required_input_bytes {
             return Err(DisplayRenderError::GpuBufferSizeMismatch {
@@ -1469,7 +583,7 @@ impl GpuPreviewTextureRenderer {
             .as_ref()
             .expect("preview params buffer was just ensured")
             .buffer;
-        let uniform_bytes = config.to_uniform_bytes_with_rgb_sink_policy(info, rgb_sink_policy)?;
+        let uniform_bytes = config.to_uniform_bytes(info);
         queue.write_buffer(params_buffer, 0, &uniform_bytes);
         let params_upload = params_upload_start.elapsed();
 
@@ -1639,18 +753,6 @@ fn packed_u16_input_byte_len(pixel_count: usize) -> Result<u64, DisplayRenderErr
             height: u32::MAX,
         },
     })
-}
-
-fn align_to_copy_bytes(value: u64) -> u64 {
-    let alignment = wgpu::COPY_BUFFER_ALIGNMENT;
-    value.div_ceil(alignment) * alignment
-}
-
-fn align_to(value: u64, alignment: u64) -> u64 {
-    if alignment <= 1 {
-        return value;
-    }
-    value.div_ceil(alignment) * alignment
 }
 
 fn buffer_binding<'a>(
@@ -1923,94 +1025,4 @@ fn invert_3x3(matrix: [f64; 9]) -> Option<[f64; 9]> {
 
 fn f64_matrix_to_f32(matrix: [f64; 9]) -> [f32; 9] {
     matrix.map(|value| value as f32)
-}
-
-fn p999_histogram_result_from_mapped(
-    mapped: &[u8],
-    config: GpuP999HistogramConfig,
-    stats_offset: u64,
-    extra_scale: f32,
-) -> Result<GpuP999HistogramResult, DisplayRenderError> {
-    let bin_count = usize::try_from(config.bin_count).map_err(|_| {
-        DisplayRenderError::InvalidParams("p999 histogram bin count does not fit usize".to_string())
-    })?;
-    let bin_bytes = bin_count.checked_mul(4).ok_or_else(|| {
-        DisplayRenderError::InvalidParams("p999 histogram bin byte count overflow".to_string())
-    })?;
-    let stats_offset = usize::try_from(stats_offset).map_err(|_| {
-        DisplayRenderError::InvalidParams(
-            "p999 histogram stats offset does not fit usize".to_string(),
-        )
-    })?;
-    let stats_end = stats_offset.checked_add(4).ok_or_else(|| {
-        DisplayRenderError::InvalidParams("p999 histogram stats offset overflow".to_string())
-    })?;
-    if mapped.len() < bin_bytes || mapped.len() < stats_end {
-        return Err(DisplayRenderError::GpuBufferSizeMismatch {
-            buffer: "p999 histogram readback",
-            required_bytes: u64::try_from(stats_end.max(bin_bytes)).unwrap_or(u64::MAX),
-            actual_bytes: u64::try_from(mapped.len()).unwrap_or(u64::MAX),
-        });
-    }
-
-    let mut total_samples = 0_u64;
-    let mut cumulative = 0_u64;
-    let mut p999_bin = 0_usize;
-    let mut max_nonzero_bin = None;
-    let mut bins = mapped[..bin_bytes].chunks_exact(4).enumerate();
-    for (index, bytes) in bins.by_ref() {
-        let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        if count != 0 {
-            max_nonzero_bin = Some(index);
-        }
-        total_samples = total_samples.saturating_add(u64::from(count));
-    }
-    if total_samples == 0 {
-        return Ok(GpuP999HistogramResult {
-            luma_p999: 0.0,
-            scale_p999: config.max_scale,
-            final_scale: config.max_scale * extra_scale,
-            total_samples: 0,
-            overflow_count: 0,
-            max_luma_observed: 0.0,
-            histogram_bins: config.bin_count,
-            readback_bytes: mapped.len(),
-        });
-    }
-
-    let target_rank = ((total_samples as f64) * f64::from(config.target_percentile))
-        .ceil()
-        .max(1.0) as u64;
-    for (index, bytes) in mapped[..bin_bytes].chunks_exact(4).enumerate() {
-        let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        cumulative = cumulative.saturating_add(u64::from(count));
-        if cumulative >= target_rank {
-            p999_bin = index;
-            break;
-        }
-    }
-
-    let bin_width = (config.luma_max - config.luma_min) / config.bin_count as f32;
-    let luma_p999 = (config.luma_min + ((p999_bin as f32) + 1.0) * bin_width)
-        .clamp(config.luma_min, config.luma_max);
-    let max_luma_observed = max_nonzero_bin
-        .map(|index| (config.luma_min + ((index as f32) + 1.0) * bin_width).min(config.luma_max))
-        .unwrap_or(0.0);
-    let overflow_count = u32::from_le_bytes([
-        mapped[stats_offset],
-        mapped[stats_offset + 1],
-        mapped[stats_offset + 2],
-        mapped[stats_offset + 3],
-    ]);
-    let scale_p999 = p999_scale_for_luma(luma_p999, config);
-    Ok(GpuP999HistogramResult {
-        luma_p999,
-        scale_p999,
-        final_scale: scale_p999 * extra_scale,
-        total_samples: u32::try_from(total_samples).unwrap_or(u32::MAX),
-        overflow_count,
-        max_luma_observed,
-        histogram_bins: config.bin_count,
-        readback_bytes: mapped.len(),
-    })
 }

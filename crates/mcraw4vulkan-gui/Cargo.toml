@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 publish = false
@@ -20,7 +19,9 @@ mcraw4vulkan = { path = "../mcraw4vulkan" }
 mcraw4vulkan-display-sound = { path = "../mcraw4vulkan-display-sound" }
 mcraw4vulkan-preflight = { path = "../mcraw4vulkan-preflight" }
 mcraw4vulkan-sdl2-wgpu-surface = { path = "../mcraw4vulkan-sdl2-wgpu-surface" }
+mundy = { version = "=0.2.3", default-features = false, features = ["async-io", "callback", "color-scheme"] }
 png = "0.18.1"
+serde.workspace = true
 serde_json.workspace = true
 wgpu = { version = "=24.0.5", default-features = false, features = ["vulkan-portability"] }
 

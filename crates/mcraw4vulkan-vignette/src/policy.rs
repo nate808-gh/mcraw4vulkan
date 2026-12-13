@@ -143,27 +143,6 @@ impl VignetteCorrectionOptions {
         }
     }
 
-    pub fn enabled_with_policy(
-        bayer_pattern: BayerPattern,
-        input_black_level: [f32; BAYER_CFA_PLANE_COUNT],
-        output_white_level: u16,
-        correction_policy: VignetteCorrectionPolicy,
-    ) -> Self {
-        Self {
-            mode: VignetteCorrectionMode::Enabled,
-            correction_policy,
-            coordinate_mapping: VignetteCoordinateMapping::VisibleFrame,
-            bayer_pattern,
-            input_black_level,
-            output_white_level,
-        }
-    }
-
-    pub fn with_policy(mut self, correction_policy: VignetteCorrectionPolicy) -> Self {
-        self.correction_policy = correction_policy;
-        self
-    }
-
     pub fn output_black_level(self) -> [f32; BAYER_CFA_PLANE_COUNT] {
         match self.mode {
             VignetteCorrectionMode::Disabled => self.input_black_level,

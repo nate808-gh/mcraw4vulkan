@@ -67,13 +67,6 @@ pub struct DngFrameDescriptionOverrides {
 }
 
 impl DngFrameDescriptionOverrides {
-    pub fn black_level_zero() -> Self {
-        Self {
-            black_level: Some([0.0; 4]),
-            ..Self::default()
-        }
-    }
-
     pub fn corrected_pixel_domain() -> Self {
         Self {
             black_level: Some([0.0; 4]),

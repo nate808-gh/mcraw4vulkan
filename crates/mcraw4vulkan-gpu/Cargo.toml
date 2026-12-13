@@ -1,14 +1,16 @@
 [package]
 name = "mcraw4vulkan-gpu"
 description = "wgpu raw-frame decoding for mcraw4vulkan."
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
 anyhow.workspace = true

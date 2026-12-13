@@ -6,6 +6,8 @@ use mcraw4vulkan_mcrawcontainer::LensShadingMapValidationError;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VignetteCorrectionError {
+    InvalidCustomProfile(String),
+    InvalidEmbeddedMap(String),
     MissingSourceBlackLevel,
     MissingSourceWhiteLevel,
     NonuniformSourceWhiteLevel,
@@ -126,6 +128,12 @@ pub enum VignetteCorrectionError {
 impl fmt::Display for VignetteCorrectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidCustomProfile(reason) => {
+                write!(formatter, "custom vignette map: {reason}")
+            }
+            Self::InvalidEmbeddedMap(reason) => {
+                write!(formatter, "embedded vignette map: {reason}")
+            }
             Self::MissingSourceBlackLevel => formatter.write_str("missing black level"),
             Self::MissingSourceWhiteLevel => formatter.write_str("missing white level"),
             Self::NonuniformSourceWhiteLevel => formatter.write_str("nonuniform source white"),

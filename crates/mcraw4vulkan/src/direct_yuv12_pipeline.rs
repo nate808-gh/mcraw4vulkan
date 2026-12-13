@@ -448,10 +448,10 @@ impl OneSharedComputeTwoReadbackDirectYuv12Scheduler {
             ),
             DirectYuv12FrameFeeder::NativePayload {
                 raw_payload,
-                payload_layout: FramePayloadLayout::BinnedRaw16Type6 { row_stride },
+                payload_layout: FramePayloadLayout::Raw16Type6(type6),
             } => PreparedNativeWorkPlan::Type6(
                 decode_scratch
-                    .prepare_type6(raw_payload, frame.extraction_dimensions, row_stride)
+                    .prepare_type6(raw_payload, frame.extraction_dimensions, type6)
                     .map_err(|error| DirectYuv12PipelineError::Decode(error.to_string()))?,
             ),
             DirectYuv12FrameFeeder::CpuDecodedPackedU16 { .. } => PreparedNativeWorkPlan::None,
@@ -473,14 +473,14 @@ impl OneSharedComputeTwoReadbackDirectYuv12Scheduler {
                 ),
             DirectYuv12FrameFeeder::NativePayload {
                 raw_payload,
-                payload_layout: FramePayloadLayout::BinnedRaw16Type6 { row_stride },
+                payload_layout: FramePayloadLayout::Raw16Type6(type6),
             } => self
                 .backend
                 .prospective_prepared_type6_no_readback_slot_allocation(
                     SHARED_DECODER_SLOT,
                     raw_payload,
                     frame.extraction_dimensions,
-                    row_stride,
+                    type6,
                     match prepared_work_plan {
                         PreparedNativeWorkPlan::Type6(prepared) => prepared,
                         _ => unreachable!("type-6 feeder has a prepared plan"),
@@ -627,14 +627,14 @@ impl OneSharedComputeTwoReadbackDirectYuv12Scheduler {
                 ),
             DirectYuv12FrameFeeder::NativePayload {
                 raw_payload,
-                payload_layout: FramePayloadLayout::BinnedRaw16Type6 { row_stride },
+                payload_layout: FramePayloadLayout::Raw16Type6(type6),
             } => self
                 .backend
                 .submit_prepared_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_slot_with_vignette(
                     SHARED_DECODER_SLOT,
                     raw_payload,
                     frame.extraction_dimensions,
-                    row_stride,
+                    type6,
                     match prepared_work_plan {
                         PreparedNativeWorkPlan::Type6(prepared) => prepared,
                         _ => unreachable!("type-6 feeder has a prepared plan"),
@@ -1132,11 +1132,11 @@ impl OneSharedComputeTwoReadbackDirectYuv12Scheduler {
                     .device()
                     .poll(wgpu::Maintain::wait_for(pending.submitted.submission_index));
             }
-            if slot.map_active
-                && let Some(buffer) = slot.buffer.as_ref()
-            {
-                buffer.unmap();
-                slot.map_active = false;
+            if slot.map_active {
+                if let Some(buffer) = slot.buffer.as_ref() {
+                    buffer.unmap();
+                    slot.map_active = false;
+                }
             }
         }
     }

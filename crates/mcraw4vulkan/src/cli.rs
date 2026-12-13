@@ -9,7 +9,7 @@ use crate::app_policy::{DngAppBackendPolicy, DngAppPolicy, DngMountPolicy};
 use crate::app_runner::run_display_cli;
 use crate::display_window::{
     DisplayCliBackend, DisplayCliOverlay, DisplayCliRunConfig, DisplayCliSettings, DisplayCliSound,
-    DisplayCliVignette, DisplayCliVsync,
+    DisplayCliVignette, DisplayCliVsync, DisplayVignetteMap,
 };
 use crate::measurement_cli::{
     InternalMeasurementCommand, InternalMeasurementConfig, InternalMeasurementFlagState,
@@ -20,16 +20,21 @@ use crate::pipe_cli::{
     PipeCliBackend, PipeCliOutput, PipeCliRunConfig, PipeCliVignette, run_pipe_cli,
     write_pipe_metadata_json_for_config,
 };
+use crate::pipe_example::{CommandTarget, current_command_target};
 
 pub struct Cli;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mcraw4VulkanCommand {
     Help,
+    Version,
+    CreateThumbnails(Option<PathBuf>),
+    ClearAllThumbnails,
     Display(DisplayCommand),
     Dng(DngCommand),
     Pipe(PipeCommand),
     PipeHelp,
+    SetPipeOutputLocation(PathBuf),
     PipeMetadata(PipeMetadataCommand),
     PipeAction(PipeAction, PipeCommand),
     GyroflowProject(GyroflowProjectCommand),
@@ -38,6 +43,7 @@ pub enum Mcraw4VulkanCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayCommand {
+    pub custom_vignette_map: Option<PathBuf>,
     pub input: PathBuf,
     pub backend: ComputeBackendChoice,
     pub vignette: VignetteCorrectionChoice,
@@ -57,6 +63,7 @@ pub enum DngCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DngMountCommand {
+    pub custom_vignette_map: Option<PathBuf>,
     pub input: PathBuf,
     pub additional_inputs: Vec<PathBuf>,
     pub backend: ComputeBackendChoice,
@@ -73,25 +80,31 @@ pub struct DngUnmountFileCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeCommand {
+    pub custom_vignette_map: Option<PathBuf>,
     pub input: PathBuf,
     pub backend: ComputeBackendChoice,
     pub vignette: VignetteCorrectionChoice,
     pub settings: SettingsSourceChoice,
     pub output: PipeOutputChoice,
+    pub pipe_output_folder_location: Option<PathBuf>,
     pub(crate) internal_measurement: Option<InternalMeasurementConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GyroflowProjectCommand {
+    pub custom_vignette_map: Option<PathBuf>,
+    pub vignette: VignetteCorrectionChoice,
     pub input: PathBuf,
     pub folder: bool,
-    pub lens_profile: PathBuf,
+    pub pipe_output_folder_location: Option<PathBuf>,
+    pub lens_profile: Option<PathBuf>,
     // Validated decimal text preserves Eq for the existing command model.
     pub rolling_shutter_ms: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipeMetadataCommand {
+    pub custom_vignette_map: Option<PathBuf>,
     pub input: PathBuf,
     pub backend: ComputeBackendChoice,
     pub vignette: VignetteCorrectionChoice,
@@ -151,13 +164,6 @@ pub enum PipeOutputChoice {
     File(PathBuf),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DngMountNaming {
-    pub mounted_folder: PathBuf,
-    pub first_dng_path: PathBuf,
-    pub audio_path: PathBuf,
-}
-
 impl Cli {
     pub fn parse_production_env() -> Result<Mcraw4VulkanCommand> {
         let args = std::env::args_os()
@@ -183,6 +189,19 @@ impl Cli {
 
         match command.as_str() {
             "-h" | "--help" | "help" => Ok(Mcraw4VulkanCommand::Help),
+            "-V" | "--version" if rest.is_empty() => Ok(Mcraw4VulkanCommand::Version),
+            "-V" | "--version" => bail!("--version takes no arguments"),
+            "--create-thumbnails" => match rest {
+                [] => Ok(Mcraw4VulkanCommand::CreateThumbnails(None)),
+                [folder] if !folder.is_empty() && !folder.starts_with('-') => Ok(
+                    Mcraw4VulkanCommand::CreateThumbnails(Some(PathBuf::from(folder))),
+                ),
+                _ => bail!("usage: mcraw4vulkan --create-thumbnails [FOLDER]"),
+            },
+            "--clear-all-thumbnails" if rest.is_empty() => {
+                Ok(Mcraw4VulkanCommand::ClearAllThumbnails)
+            }
+            "--clear-all-thumbnails" => bail!("--clear-all-thumbnails takes no arguments"),
             "display" if is_single_help_arg(rest) => Ok(Mcraw4VulkanCommand::Help),
             "display" => parse_display(rest).map(Mcraw4VulkanCommand::Display),
             "dng" if is_single_help_arg(rest) => Ok(Mcraw4VulkanCommand::Help),
@@ -198,11 +217,62 @@ impl Cli {
     }
 
     pub fn usage() -> &'static str {
-        "mcraw4vulkan\n\nUsage:\n  mcraw4vulkan display [--gpu|--cpu] [--no-vig-correction|--with-vig-correction] [--vsync|--no-vsync] [--with-sound] [--default|--optimized] [--with-overlay|--no-overlay] FILE.mcraw\n  mcraw4vulkan dng [--gpu|--cpu] [--no-vig-correction|--with-vig-correction] [--default|--optimized] FILE.mcraw\n  mcraw4vulkan dng unmount FILE.mcraw\n  mcraw4vulkan dng unmount all\n  mcraw4vulkan pipe [--gpu|--cpu] [--no-vig-correction|--with-vig-correction] [--default|--optimized] [--output FILE] FILE.mcraw\n  mcraw4vulkan pipe --metadata FILE.mcraw\n  mcraw4vulkan pipe --pipe-example FILE.mcraw\n  mcraw4vulkan pipe --export FILE.mcraw\n  mcraw4vulkan pipe --export-folder FOLDER\n  mcraw4vulkan pipe --export-proxy FILE.mcraw\n  mcraw4vulkan pipe --export-proxy-folder FOLDER\n  mcraw4vulkan pipe --export-422 FILE.mcraw\n  mcraw4vulkan pipe --export-422-folder FOLDER\n  mcraw4vulkan pipe --gyroflow-project --lensprofile PROFILE.json [--rolling-shutter MILLISECONDS] FILE.mcraw\n  mcraw4vulkan pipe --gyroflow-project-folder --lensprofile PROFILE.json [--rolling-shutter MILLISECONDS] FOLDER\n  mcraw4vulkan optimizer FILE.mcraw\n  mcraw4vulkan optimizer --restore-defaults\n\nCommands:\n  display     show the 8-bit preview in a window; press F to toggle fullscreen\n  dng         mount or unmount mcraw4vulkan-owned virtual DNG plus audio folders\n  pipe        write direct yuv444p12le rawvideo or print PIPE metadata JSON\n  optimizer   measure and optionally save optimized settings\n\nDefaults:\n  display:   --gpu --no-vig-correction --vsync --default --with-overlay\n  dng:       --gpu --with-vig-correction --default\n  pipe:      --gpu --with-vig-correction --default\n\nPIPE output contract:\n  stdout is planar yuv444p12le: full Y, Cb, then Cr planes; six bytes per pixel. Samples are little-endian 16-bit words with 12 meaningful low bits. Color is TV-range BT.2020/D65, original Apple Log, BT.2020 NCL, no alpha channel. To correctly display the output file in another app, you may have to manually assign BT2020 AppleLog in that app\n  Diagnostics, progress, and warnings use stderr only.\n\nDisplay audio:\n  display --with-sound plays synced clip audio and is valid only with Vsync display.\n  display --with-sound cannot be combined with --no-vsync.\n\nDNG mounts:\n  dng FILE.mcraw mounts one virtual DNG and audio folder; it does not export DNGs directly.\n  The command serves one foreground mount per clip. macOS uses macFUSE FSKit at $HOME/mcraw4vulkan/<clip>; the actual path is reported.\n  Start one dng command per mounted clip; press Ctrl-C to stop a foreground mount.\n\nDNG unmounts:\n  dng unmount FILE.mcraw  unmount the per-file DNG mount for FILE.mcraw\n  dng unmount all         unmount all mcraw4vulkan-owned DNG mounts\n\nExamples:\n  mcraw4vulkan display --gpu --no-vig-correction --vsync --with-overlay --default FILE.mcraw\n  mcraw4vulkan display --with-sound FILE.mcraw\n  mcraw4vulkan display --cpu --no-vsync --no-overlay FILE.mcraw\n  mcraw4vulkan dng --gpu --with-vig-correction --default FILE.mcraw\n  mcraw4vulkan dng unmount FILE.mcraw\n  mcraw4vulkan dng unmount all\n  mcraw4vulkan pipe --gpu --with-vig-correction --output clip.yuv444p12le FILE.mcraw\n  mcraw4vulkan pipe --metadata FILE.mcraw\n  mcraw4vulkan pipe --pipe-example FILE.mcraw\n  mcraw4vulkan pipe --export FILE.mcraw\n  mcraw4vulkan pipe --export-folder FOLDER\n  mcraw4vulkan pipe --export-proxy FILE.mcraw\n  mcraw4vulkan pipe --export-proxy-folder FOLDER\n  mcraw4vulkan pipe --export-422 FILE.mcraw\n  mcraw4vulkan pipe --export-422-folder FOLDER\n  mcraw4vulkan pipe --gyroflow-project --lensprofile PROFILE.json [--rolling-shutter MILLISECONDS] FILE.mcraw\n  mcraw4vulkan pipe --gyroflow-project-folder --lensprofile PROFILE.json [--rolling-shutter MILLISECONDS] FOLDER\n  mcraw4vulkan optimizer FILE.mcraw\n  mcraw4vulkan optimizer --restore-defaults\n\nPIPE stdout safety:\n  pipe without --output writes raw bytes to stdout only when stdout is not a terminal.\n  Diagnostics, progress, and warnings use stderr."
+        include_str!("../CLI-HELP.txt").trim_end()
     }
 
     pub fn pipe_usage() -> &'static str {
-        "mcraw4vulkan pipe\n\nUsage:\n  mcraw4vulkan pipe [--gpu|--cpu] [--no-vig-correction|--with-vig-correction] [--default|--optimized] [--output FILE] FILE.mcraw\n  mcraw4vulkan pipe --metadata FILE.mcraw\n  mcraw4vulkan pipe --pipe-example FILE.mcraw\n  mcraw4vulkan pipe --export FILE.mcraw\n  mcraw4vulkan pipe --export-folder FOLDER\n  mcraw4vulkan pipe --export-proxy FILE.mcraw\n  mcraw4vulkan pipe --export-proxy-folder FOLDER\n  mcraw4vulkan pipe --export-422 FILE.mcraw\n  mcraw4vulkan pipe --export-422-folder FOLDER\n  mcraw4vulkan pipe --gyroflow-project --lensprofile PROFILE.json [--rolling-shutter MILLISECONDS] FILE.mcraw\n  mcraw4vulkan pipe --gyroflow-project-folder --lensprofile PROFILE.json [--rolling-shutter MILLISECONDS] FOLDER\n\nOptions:\n  --pipe-example   print the existing complete FFmpeg recipe only\n  --export         export one movie to home/mcraw4vulkan/exported_movies\n  --export-folder  export direct .mcraw files from FOLDER to the same home destination\n  --export-proxy   export one full-resolution ProRes Proxy movie to home/mcraw4vulkan/exported_proxies\n  --export-proxy-folder  export direct .mcraw files from FOLDER as ProRes Proxy movies\n  --export-422     export one Standard ProRes 422 movie to home/mcraw4vulkan/exported_movies\n  --export-422-folder  export direct .mcraw files from FOLDER as Standard ProRes 422 movies\n  --metadata   print strict PIPE sidecar version 4 JSON without rendering video\n  --output     write raw yuv444p12le video bytes to FILE\n\nGyroflow projects:\n  Mandatory lens JSON and same-directory, exact same-stem .gcsv for each recording.\n  Readout defaults to 0 ms with per-frame optical correction; a measured positive\n  readout uses row-aware correction and requires profile readout direction.\n  Gyroflow CLI: PATH first, then the exact installation locations below.\n  macOS: /Applications/Gyroflow.app, ~/Applications/Gyroflow.app,\n  then ~/Desktop/Gyroflow.app.\n  Windows: Gyroflow/Gyroflow.exe under Program Files, LocalAppData/Programs,\n  or the home Desktop (conventional location only, without folder scanning).\n  Linux PATH names: gyroflow, then Gyroflow. No --gcsv option.\n  Projects go to home/mcraw4vulkan/gyroflow_projects, without overwrite.\n  Folder mode is direct-only; any skip/failure returns nonzero.\n  Apply projects only to the same source frames, order, cadence and geometry.\n\nOutput contract:\n  stdout is planar yuv444p12le: full Y, Cb, then Cr planes; six bytes per pixel. Samples are little-endian 16-bit words with 12 meaningful low bits. Color is TV-range BT.2020/D65, original Apple Log, BT.2020 NCL, no alpha channel. To correctly display the output file in another app, you may have to manually assign BT2020 AppleLog in that app\n\nPIPE stdout safety:\n  pipe without --output writes raw bytes to stdout only when stdout is not a terminal.\n  Diagnostics, progress, and warnings use stderr."
+        "mcraw4vulkan pipe
+  Show this help with --help, -h or help.
+
+ProRes 4444
+  mcraw4vulkan pipe --export FILE.mcraw
+  mcraw4vulkan pipe --export-folder FOLDER
+
+ProRes 422
+  mcraw4vulkan pipe --export-422 FILE.mcraw
+  mcraw4vulkan pipe --export-422-folder FOLDER
+
+ProRes Proxy
+  mcraw4vulkan pipe --export-proxy FILE.mcraw
+  mcraw4vulkan pipe --export-proxy-folder FOLDER
+
+Output location
+  mcraw4vulkan pipe --output-location FOLDER
+  mcraw4vulkan pipe --output-location FOLDER --export FILE.mcraw
+
+  --output-location saves the parent folder for exports.
+  Folder exports read recordings directly inside the input folder.
+
+Gyroflow
+  mcraw4vulkan pipe --gyroflow-project --lensprofile LENS.json FILE.mcraw
+  mcraw4vulkan pipe --gyroflow-project-folder --lensprofile LENS.json FOLDER
+  mcraw4vulkan pipe --gyroflow-project --lensprofile LENS.json --rolling-shutter MS FILE.mcraw
+  mcraw4vulkan pipe --gyroflow-project --lensprofile LENS.json --output-location FOLDER FILE.mcraw
+
+  Uses embedded gyro data or a matching .gcsv file. Readout defaults to 0 ms.
+  macOS always saves projects to $HOME/mcraw4vulkan/gyroflow_projects.
+
+Vignette correction
+  mcraw4vulkan pipe --no-vig-correction --export FILE.mcraw
+  mcraw4vulkan pipe --custom-vignette-map PROFILE.json --export FILE.mcraw
+
+  Correction is on by default (--with-vig-correction).
+  Turning correction off also disables the custom map.
+
+Direct output
+  mcraw4vulkan pipe FILE.mcraw
+  mcraw4vulkan pipe --output OUTPUT FILE.mcraw
+  mcraw4vulkan pipe --metadata FILE.mcraw
+  mcraw4vulkan pipe --pipe-example FILE.mcraw
+
+  Redirect or pipe stdout for raw video (yuv444p12le, BT.2020, Apple Log).
+  --metadata prints JSON. --pipe-example prints an FFmpeg command.
+  Diagnostics go to stderr.
+
+Decode settings
+  mcraw4vulkan pipe --cpu --optimized --export FILE.mcraw
+
+  Movies, raw output, metadata and recipes default to --gpu and --default."
     }
 }
 
@@ -212,6 +282,14 @@ pub fn run_from_env_args() -> Result<()> {
 
 pub fn run_production_command(command: Mcraw4VulkanCommand) -> Result<()> {
     match command {
+        Mcraw4VulkanCommand::CreateThumbnails(folder) => {
+            crate::thumbnails::run_create(folder.as_deref())
+        }
+        Mcraw4VulkanCommand::ClearAllThumbnails => crate::thumbnails::run_clear(),
+        Mcraw4VulkanCommand::Version => {
+            println!("mcraw4vulkan {}", crate::RELEASE_LABEL);
+            Ok(())
+        }
         Mcraw4VulkanCommand::Help => {
             println!("{}", Cli::usage());
             Ok(())
@@ -255,6 +333,14 @@ pub fn run_production_command(command: Mcraw4VulkanCommand) -> Result<()> {
             println!("{}", Cli::pipe_usage());
             Ok(())
         }
+        Mcraw4VulkanCommand::SetPipeOutputLocation(parent) => {
+            let root = crate::playlist_store::select_pipe_output_folder(
+                &active_playlist_path()?,
+                Some(&parent),
+            )?;
+            println!("Pipe output folder: {}", root.path().display());
+            Ok(())
+        }
         Mcraw4VulkanCommand::PipeMetadata(command) => {
             let effective = effective_settings_for_choice(command.settings);
             warn_if_optimized_state_fallback(&effective);
@@ -264,27 +350,61 @@ pub fn run_production_command(command: Mcraw4VulkanCommand) -> Result<()> {
             write_pipe_metadata_json_for_config(&config, &mut writer)
         }
         Mcraw4VulkanCommand::PipeAction(action, command) => run_pipe_action(action, command),
-        Mcraw4VulkanCommand::GyroflowProject(command) => run_gyroflow_project(command),
+        Mcraw4VulkanCommand::GyroflowProject(command) => {
+            run_gyroflow_project(command, current_command_target())
+        }
         Mcraw4VulkanCommand::Optimizer(command) => run_optimizer_command(command),
     }
 }
 
-fn run_gyroflow_project(command: GyroflowProjectCommand) -> Result<()> {
-    use crate::movie_export::gyroflow_project::{ProjectRequest, ProjectStage};
+fn active_playlist_path() -> Result<PathBuf> {
+    crate::playlist_store::default_playlist_path()
+        .ok_or_else(|| anyhow!("active playlist path unavailable"))
+}
+
+fn managed_pipe_output_root(
+    selected_parent: Option<&Path>,
+) -> Result<crate::movie_export::PipeOutputRoot> {
+    use crate::playlist_store;
+
+    let playlist = active_playlist_path()?;
+    if let Some(parent) = selected_parent {
+        playlist_store::admit_inline_output_folder(&playlist, parent)
+    } else {
+        playlist_store::load_pipe_output_root(&playlist)
+    }
+}
+
+fn run_gyroflow_project(command: GyroflowProjectCommand, target: CommandTarget) -> Result<()> {
+    use crate::movie_export::gyroflow_project::{self, LensIntent, ProjectRequest, ProjectStage};
     use crate::movie_export::{ExportHandle, ExportInputs, ExportSnapshot};
     use std::sync::{Arc, atomic::AtomicBool};
+    let fixed_root = gyroflow_project::fixed_output_root(target);
+    if fixed_root.is_some() && command.pipe_output_folder_location.is_some() {
+        eprintln!("--output-location does not apply to macOS Gyroflow project output.");
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let token = Arc::clone(&cancel);
     ctrlc::try_set_handler(move || token.store(true, std::sync::atomic::Ordering::Relaxed))?;
+    let (lens_intent, inputs) = if command.folder {
+        (LensIntent::Batch, ExportInputs::Folder(command.input))
+    } else {
+        (LensIntent::Manual, ExportInputs::Files(vec![command.input]))
+    };
     let mut handle = ExportHandle::start_project(
         ProjectRequest {
-            inputs: if command.folder {
-                ExportInputs::Folder(command.input)
-            } else {
-                ExportInputs::Files(vec![command.input])
-            },
+            lens_intent,
+            inputs,
             lens_profile: command.lens_profile,
             rolling_shutter_ms: command.rolling_shutter_ms.parse()?,
+            vignette: command.vignette == VignetteCorrectionChoice::WithCorrection,
+            custom_vignette: mcraw4vulkan_vignette::CustomVignetteProfile::admit(
+                command.vignette == VignetteCorrectionChoice::WithCorrection,
+                command.custom_vignette_map.as_deref(),
+            )?,
+            output_root: fixed_root.unwrap_or_else(|| {
+                managed_pipe_output_root(command.pipe_output_folder_location.as_deref())
+            })?,
             producer: crate::movie_export::ProducerLocation::ThisCli,
             settings: SettingsSourceChoice::Default,
             ffmpeg: None,
@@ -292,52 +412,34 @@ fn run_gyroflow_project(command: GyroflowProjectCommand) -> Result<()> {
         cancel,
     )?;
     let mut events = 0;
-    let mut reported = std::collections::HashSet::new();
     let mut print = |snapshot: &ExportSnapshot| {
         for event in snapshot.project_events.get(events..).unwrap_or_default() {
-            let row = &snapshot.rows[event.row];
-            eprintln!(
-                "[{}/{}] {}",
-                event.row + 1,
-                snapshot.total,
-                row.source.file_name().unwrap_or_default().to_string_lossy()
-            );
-            let mut name = row.source.file_stem().unwrap_or_default().to_os_string();
-            name.push(".gyroflow");
-            let destination = snapshot.destination.join(name);
-            match event.stage {
-                ProjectStage::Checking => eprintln!("Checking source and matching GCSV"),
-                ProjectStage::Encoding => eprintln!("Encoding input file for Gyroflow"),
-                ProjectStage::Preparing => {
-                    eprintln!("Synchronizing and preparing Gyroflow project")
-                }
-                ProjectStage::Creating => eprintln!(
-                    "Creating Gyroflow project file at {}",
-                    destination.display()
-                ),
-                ProjectStage::Created => {
-                    eprintln!("Gyroflow project created: {}", destination.display())
-                }
-            }
+            let stage = match event.stage {
+                ProjectStage::Checking => "Checking motion",
+                ProjectStage::Encoding => "Encoding input file for Gyroflow",
+                ProjectStage::Preparing => "Synchronizing and preparing Gyroflow project",
+                ProjectStage::Creating => "Creating Gyroflow project",
+                ProjectStage::Created => continue,
+            };
+            eprintln!("[{}/{}] {stage}", event.row + 1, snapshot.total);
         }
         events = snapshot.project_events.len();
-        for (index, row) in snapshot.rows.iter().enumerate() {
-            if let Some(outcome) = row.outcome {
-                if reported.insert(index) && outcome != crate::movie_export::Outcome::Succeeded {
-                    eprintln!(
-                        "[{}/{}] {}",
-                        index + 1,
-                        snapshot.total,
-                        row.source.file_name().unwrap_or_default().to_string_lossy()
-                    );
-                    eprintln!("{}", row.reason);
-                }
-            }
-        }
     };
     loop {
         if let Some(result) = handle.poll() {
             print(&result.snapshot);
+            for row in &result.snapshot.rows {
+                if let (Some(project), Some(outcome)) = (&row.project, row.outcome) {
+                    eprintln!(
+                        "{}\n{}",
+                        row.source.file_name().unwrap_or_default().to_string_lossy(),
+                        project.summary(outcome)
+                    );
+                    if let Some(warning) = project.warning(&row.source) {
+                        eprintln!("{warning}");
+                    }
+                }
+            }
             eprintln!("{}", result.snapshot.counts_text());
             if let Some(problem) = &result.problem {
                 eprintln!("{problem}");
@@ -364,13 +466,14 @@ fn run_pipe_action(action: PipeAction, command: PipeCommand) -> Result<()> {
     };
     if action == PipeAction::Example {
         let facts = crate::pipe_example_facts_for_input(&command.input)?;
-        let example = crate::pipe_example::build_pipe_example(
+        let example = crate::pipe_example::build_pipe_example_with_profile(
             &command.input,
             facts,
             options.backend,
             options.settings,
             options.vignette,
             crate::pipe_example::current_command_target(),
+            command.custom_vignette_map.as_deref(),
         );
         println!("{}", example.command);
         return Ok(());
@@ -389,6 +492,11 @@ fn run_pipe_action(action: PipeAction, command: PipeCommand) -> Result<()> {
     };
     let mut handle = ExportHandle::start(
         ExportRequest {
+            custom_vignette: mcraw4vulkan_vignette::CustomVignetteProfile::admit(
+                options.vignette,
+                command.custom_vignette_map.as_deref(),
+            )?,
+            output_root: managed_pipe_output_root(command.pipe_output_folder_location.as_deref())?,
             output_kind: match action {
                 PipeAction::ExportProxy | PipeAction::ExportProxyFolder => {
                     ExportOutputKind::ProResProxy
@@ -512,25 +620,13 @@ fn resolve_pipe_output_for_stdout(
     }
 }
 
-pub fn dng_mount_naming_for_input(input: &Path) -> Result<DngMountNaming> {
-    let stem = path_stem(input)?;
-    let mounted_folder = PathBuf::from(stem.clone());
-    let first_dng_path = mounted_folder.join(format!("{stem}_000000.dng"));
-    let audio_path = mounted_folder.join(format!("{stem}.wav"));
-
-    Ok(DngMountNaming {
-        mounted_folder,
-        first_dng_path,
-        audio_path,
-    })
-}
-
 impl DisplayCommand {
     fn into_display_run_config_with_settings(
         self,
         effective: &mcraw4vulkan_optimizer::EffectiveOptimizerSettings,
     ) -> DisplayCliRunConfig {
         DisplayCliRunConfig {
+            custom_vignette_map: self.custom_vignette_map.map(DisplayVignetteMap::Path),
             input_path: self.input,
             backend: match self.backend {
                 ComputeBackendChoice::Gpu => DisplayCliBackend::Gpu,
@@ -595,7 +691,10 @@ impl DngMountCommand {
                 DngMountPolicy::platform_default()
             },
         };
-        crate::dng_mount::DngMountRunConfig::from_app_policy_inputs(&input_paths, &policy)
+        let mut config =
+            crate::dng_mount::DngMountRunConfig::from_app_policy_inputs(&input_paths, &policy)?;
+        config.custom_vignette_map = self.custom_vignette_map;
+        Ok(config)
     }
 }
 
@@ -606,6 +705,7 @@ impl PipeCommand {
         effective: &mcraw4vulkan_optimizer::EffectiveOptimizerSettings,
     ) -> PipeCliRunConfig {
         PipeCliRunConfig {
+            custom_vignette_map: self.custom_vignette_map,
             input_path: self.input,
             backend: match self.backend {
                 ComputeBackendChoice::Gpu => PipeCliBackend::Gpu,
@@ -627,6 +727,7 @@ impl PipeMetadataCommand {
         effective: &mcraw4vulkan_optimizer::EffectiveOptimizerSettings,
     ) -> PipeCliRunConfig {
         PipeCliRunConfig {
+            custom_vignette_map: self.custom_vignette_map,
             input_path: self.input,
             backend: match self.backend {
                 ComputeBackendChoice::Gpu => PipeCliBackend::Gpu,
@@ -643,6 +744,7 @@ impl PipeMetadataCommand {
 }
 
 fn parse_display(args: &[String]) -> Result<DisplayCommand> {
+    let mut custom_vignette_map = None;
     let mut backend = FlagChoice::new(ComputeBackendChoice::Gpu);
     let mut vignette = FlagChoice::new(VignetteCorrectionChoice::NoCorrection);
     let mut vsync = FlagChoice::new(VsyncChoice::Vsync);
@@ -670,6 +772,9 @@ fn parse_display(args: &[String]) -> Result<DisplayCommand> {
                 "--with-vig-correction",
                 VignetteCorrectionChoice::WithCorrection,
             )?,
+            "--custom-vignette-map" => {
+                consume_custom_vignette_map(args, &mut index, &mut custom_vignette_map)?;
+            }
             "--vsync" => vsync.set("--vsync", VsyncChoice::Vsync)?,
             "--no-vsync" => vsync.set("--no-vsync", VsyncChoice::NoVsync)?,
             "--with-sound" => {
@@ -696,6 +801,12 @@ fn parse_display(args: &[String]) -> Result<DisplayCommand> {
     }
     let internal_measurement =
         finalize_internal_measurement(InternalMeasurementCommand::Display, internal_measurement)?;
+    if internal_measurement.is_some()
+        && vignette.value == VignetteCorrectionChoice::WithCorrection
+        && custom_vignette_map.is_some()
+    {
+        bail!("display --internal-measure uses automatic correction when enabled");
+    }
     if internal_measurement.is_some() && overlay.flag.is_some() {
         bail!(
             "display --internal-measure uses a no-window runner; overlay flags are not applicable"
@@ -709,6 +820,7 @@ fn parse_display(args: &[String]) -> Result<DisplayCommand> {
     }
 
     Ok(DisplayCommand {
+        custom_vignette_map,
         input: required_input(input, "display")?,
         backend: backend.value,
         vignette: vignette.value,
@@ -729,6 +841,7 @@ fn parse_dng(args: &[String]) -> Result<DngCommand> {
         return parse_dng_unmount(&args[1..]);
     }
 
+    let mut custom_vignette_map = None;
     let mut backend = FlagChoice::new(ComputeBackendChoice::Gpu);
     let mut vignette = FlagChoice::new(VignetteCorrectionChoice::WithCorrection);
     let mut settings = FlagChoice::new(SettingsSourceChoice::Default);
@@ -749,6 +862,9 @@ fn parse_dng(args: &[String]) -> Result<DngCommand> {
                     bail!("--mountpoint requires one absolute path")
                 }
                 mountpoint = Some(PathBuf::from(path));
+            }
+            "--custom-vignette-map" => {
+                consume_custom_vignette_map(args, &mut index, &mut custom_vignette_map)?
             }
             "export" | "mount" => {
                 bail!("dng has no export or mount subcommand; use: mcraw4vulkan dng FILE.mcraw")
@@ -792,6 +908,7 @@ fn parse_dng(args: &[String]) -> Result<DngCommand> {
     let input = input_paths.remove(0);
 
     Ok(DngCommand::Mount(DngMountCommand {
+        custom_vignette_map,
         input,
         additional_inputs: input_paths,
         #[cfg(target_os = "macos")]
@@ -830,6 +947,11 @@ fn parse_dng_unmount(args: &[String]) -> Result<DngCommand> {
 fn parse_pipe_command(args: &[String]) -> Result<Mcraw4VulkanCommand> {
     if args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help" | "help") {
         return Ok(Mcraw4VulkanCommand::PipeHelp);
+    }
+
+    if args.first().is_some_and(|flag| flag == "--output-location") && args.len() <= 2 {
+        let parent = pipe_output_location_value(args, 1, None)?;
+        return Ok(Mcraw4VulkanCommand::SetPipeOutputLocation(parent));
     }
 
     if args.iter().take_while(|a| a.as_str() != "--").any(|a| {
@@ -871,32 +993,67 @@ fn parse_pipe_command(args: &[String]) -> Result<Mcraw4VulkanCommand> {
             );
         }
         let (index, action) = actions[0];
-        let mut raw_args = args.to_vec();
-        raw_args.remove(index);
-        let parsed = parse_pipe(&raw_args)?;
+        let parsed = parse_pipe(args, Some((index, action)))?;
         return Ok(Mcraw4VulkanCommand::PipeAction(action, parsed));
     }
     if options.clone().any(|arg| arg == "--metadata") {
         return parse_pipe_metadata(args).map(Mcraw4VulkanCommand::PipeMetadata);
     }
 
-    parse_pipe(args).map(Mcraw4VulkanCommand::Pipe)
+    parse_pipe(args, None).map(Mcraw4VulkanCommand::Pipe)
+}
+
+fn pipe_output_location_value(
+    args: &[String],
+    index: usize,
+    previous: Option<&Path>,
+) -> Result<PathBuf> {
+    if previous.is_some() {
+        bail!("--output-location was supplied more than once");
+    }
+    let path = next_value(args, index, "--output-location")?;
+    if path.is_empty() {
+        bail!("--output-location requires a folder");
+    }
+    Ok(path.into())
 }
 
 fn parse_gyroflow_project(args: &[String]) -> Result<GyroflowProjectCommand> {
+    let mut pipe_output_folder_location = None;
+    let mut vignette = FlagChoice::new(VignetteCorrectionChoice::WithCorrection);
     let mut folder = None;
     let mut profile = None;
     let mut readout = None;
     let mut input = None;
+    let mut custom_vignette_map = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--custom-vignette-map" => {
+                consume_custom_vignette_map(args, &mut index, &mut custom_vignette_map)?;
+            }
             "--gyroflow-project" | "--gyroflow-project-folder" => {
                 if folder.is_some() {
                     bail!("PIPE action selectors are mutually exclusive and may appear only once");
                 }
                 folder = Some(args[index] == "--gyroflow-project-folder");
             }
+            "--output-location" => {
+                index += 1;
+                pipe_output_folder_location = Some(pipe_output_location_value(
+                    args,
+                    index,
+                    pipe_output_folder_location.as_deref(),
+                )?);
+            }
+            "--no-vig-correction" => vignette.set(
+                "--no-vig-correction",
+                VignetteCorrectionChoice::NoCorrection,
+            )?,
+            "--with-vig-correction" => vignette.set(
+                "--with-vig-correction",
+                VignetteCorrectionChoice::WithCorrection,
+            )?,
             "--lensprofile" => {
                 if profile.is_some() {
                     bail!("--lensprofile was supplied more than once");
@@ -925,7 +1082,7 @@ fn parse_gyroflow_project(args: &[String]) -> Result<GyroflowProjectCommand> {
                 break;
             }
             value if value.starts_with('-') => bail!(
-                "unknown Gyroflow project option {value:?}; motion is always the same-stem sibling .gcsv"
+                "unknown Gyroflow project option {value:?}; motion is discovered from the original or its exact sibling .gcsv"
             ),
             value => set_input(&mut input, value, "pipe project")?,
         }
@@ -934,8 +1091,10 @@ fn parse_gyroflow_project(args: &[String]) -> Result<GyroflowProjectCommand> {
     Ok(GyroflowProjectCommand {
         input: input.ok_or_else(|| anyhow!("project command requires a source file or folder"))?,
         folder: folder.unwrap_or(false),
-        lens_profile: profile
-            .ok_or_else(|| anyhow!("project command requires --lensprofile PROFILE.json"))?,
+        pipe_output_folder_location,
+        custom_vignette_map,
+        vignette: vignette.value,
+        lens_profile: profile,
         rolling_shutter_ms: readout.unwrap_or_else(|| "0".into()),
     })
 }
@@ -946,6 +1105,7 @@ fn parse_pipe_metadata(args: &[String]) -> Result<PipeMetadataCommand> {
     let mut vignette = FlagChoice::new(VignetteCorrectionChoice::WithCorrection);
     let mut settings = FlagChoice::new(SettingsSourceChoice::Default);
     let mut input: Option<PathBuf> = None;
+    let mut custom_vignette_map = None;
     let mut index = 0usize;
     while index < args.len() {
         if args[index] == "--" {
@@ -955,6 +1115,9 @@ fn parse_pipe_metadata(args: &[String]) -> Result<PipeMetadataCommand> {
             break;
         }
         match args[index].as_str() {
+            "--custom-vignette-map" => {
+                consume_custom_vignette_map(args, &mut index, &mut custom_vignette_map)?;
+            }
             "--metadata" => {
                 if metadata_seen {
                     bail!("--metadata was supplied more than once");
@@ -1008,12 +1171,14 @@ fn parse_pipe_metadata(args: &[String]) -> Result<PipeMetadataCommand> {
     Ok(PipeMetadataCommand {
         input: required_input(input, "pipe --metadata")?,
         backend: backend.value,
+        custom_vignette_map,
         vignette: vignette.value,
         settings: settings.value,
     })
 }
 
-fn parse_pipe(args: &[String]) -> Result<PipeCommand> {
+fn parse_pipe(args: &[String], action: Option<(usize, PipeAction)>) -> Result<PipeCommand> {
+    let mut pipe_output_folder_location = None;
     let mut backend = FlagChoice::new(ComputeBackendChoice::Gpu);
     let mut vignette = FlagChoice::new(VignetteCorrectionChoice::WithCorrection);
     let mut settings = FlagChoice::new(SettingsSourceChoice::Default);
@@ -1022,8 +1187,13 @@ fn parse_pipe(args: &[String]) -> Result<PipeCommand> {
     let mut internal_measurement = InternalMeasurementFlagState::default();
     let mut input: Option<PathBuf> = None;
 
+    let mut custom_vignette_map = None;
     let mut index = 0usize;
     while index < args.len() {
+        if action.is_some_and(|(selector, _)| index == selector) {
+            index += 1;
+            continue;
+        }
         if args[index] == "--" {
             for value in &args[index + 1..] {
                 set_input(&mut input, value, "pipe")?;
@@ -1036,6 +1206,9 @@ fn parse_pipe(args: &[String]) -> Result<PipeCommand> {
             continue;
         }
         match args[index].as_str() {
+            "--custom-vignette-map" => {
+                consume_custom_vignette_map(args, &mut index, &mut custom_vignette_map)?;
+            }
             "--gpu" => backend.set("--gpu", ComputeBackendChoice::Gpu)?,
             "--cpu" => backend.set("--cpu", ComputeBackendChoice::Cpu)?,
             "--no-vig-correction" => vignette.set(
@@ -1053,6 +1226,19 @@ fn parse_pipe(args: &[String]) -> Result<PipeCommand> {
             }
             "--with-overlay" | "--no-overlay" => {
                 bail!("{} is only valid with display", args[index])
+            }
+            "--output-location" => {
+                if action.is_none_or(|(_, action)| action == PipeAction::Example) {
+                    bail!(
+                        "--output-location requires a folder on its own or with a managed export"
+                    );
+                }
+                index += 1;
+                pipe_output_folder_location = Some(pipe_output_location_value(
+                    args,
+                    index,
+                    pipe_output_folder_location.as_deref(),
+                )?);
             }
             "--output" => {
                 if output_flag_seen {
@@ -1083,6 +1269,12 @@ fn parse_pipe(args: &[String]) -> Result<PipeCommand> {
     }
     let internal_measurement =
         finalize_internal_measurement(InternalMeasurementCommand::Pipe, internal_measurement)?;
+    if internal_measurement.is_some()
+        && vignette.value == VignetteCorrectionChoice::WithCorrection
+        && custom_vignette_map.is_some()
+    {
+        bail!("pipe --internal-measure uses automatic correction when enabled");
+    }
     if internal_measurement.is_some() && output_flag_seen {
         bail!(
             "pipe --internal-measure uses internal discard/count output and does not accept --output"
@@ -1099,9 +1291,11 @@ fn parse_pipe(args: &[String]) -> Result<PipeCommand> {
     Ok(PipeCommand {
         input,
         backend: backend.value,
+        custom_vignette_map,
         vignette: vignette.value,
         settings: settings.value,
         output,
+        pipe_output_folder_location,
         internal_measurement,
     })
 }
@@ -1179,6 +1373,23 @@ fn required_input(input: Option<PathBuf>, command: &str) -> Result<PathBuf> {
     input.ok_or_else(|| anyhow!("{command} requires FILE.mcraw"))
 }
 
+fn consume_custom_vignette_map(
+    args: &[String],
+    index: &mut usize,
+    selected: &mut Option<PathBuf>,
+) -> Result<()> {
+    if selected.is_some() {
+        bail!("--custom-vignette-map was supplied more than once");
+    }
+    *index += 1;
+    *selected = Some(PathBuf::from(next_value(
+        args,
+        *index,
+        "--custom-vignette-map",
+    )?));
+    Ok(())
+}
+
 fn next_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str> {
     let Some(value) = args.get(index) else {
         bail!("{flag} requires a path")
@@ -1187,16 +1398,6 @@ fn next_value<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a st
         bail!("{flag} requires a path, got option {value:?}")
     }
     Ok(value)
-}
-
-fn path_stem(path: &Path) -> Result<String> {
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-        bail!("path {:?} does not have a valid UTF-8 file stem", path);
-    };
-    if stem.is_empty() {
-        bail!("path {:?} does not have a non-empty file stem", path);
-    }
-    Ok(stem.to_string())
 }
 
 fn effective_settings_for_choice(

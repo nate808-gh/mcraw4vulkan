@@ -1,6 +1,14 @@
+mod motion;
+pub use motion::{MotionSample, MotionStreams, OisShifts};
 use std::cmp::Ordering;
 use std::fs::File;
+use std::ops::Range;
 use std::path::Path;
+
+use crate::{ContainerMetadata, FrameMetadata, McrawContainer};
+use mcraw4vulkan_core::{
+    FrameDimensions, FrameNumber, FramePayloadLayout, ResolvedFrameGeometry, Type7GeometryEvidence,
+};
 
 use crate::error::McrawContainerError as DecodeError;
 
@@ -94,6 +102,85 @@ pub struct ParsedFrame {
 }
 
 impl ParsedFrame {
+    fn read_metadata_json(&self, file: &File) -> Result<String, DecodeError> {
+        let metadata_len = self.metadata_len_usize()?;
+
+        let metadata_bytes = read_vec_at(file, self.metadata_offset, metadata_len)?;
+        String::from_utf8(metadata_bytes).map_err(|_| {
+            DecodeError::UnsupportedFormat("frame metadata is not valid UTF-8".to_string())
+        })
+    }
+
+    fn resolve_geometry(
+        &self,
+        file: &File,
+        index: usize,
+        metadata: &FrameMetadata,
+        camera: &ContainerMetadata,
+    ) -> Result<ResolvedFrameGeometry, DecodeError> {
+        let layout = metadata
+            .payload_layout()
+            .map_err(|e| DecodeError::UnsupportedFormat(e.to_string()))?;
+        let evidence = match layout {
+            FramePayloadLayout::CompressedRawcodecType7 => {
+                Some(self.read_type7_geometry(file, metadata.dimensions)?)
+            }
+            FramePayloadLayout::Raw16Type6(_) => None,
+        };
+        let mut geometry = metadata
+            .resolve_output_geometry(
+                evidence,
+                metadata.origin_zero_mapping && camera.sensor_arrangement.bayer_pattern().is_some(),
+            )
+            .map_err(|e| DecodeError::InvalidMetadata(format!("frame {index}: {e}")))?;
+        if geometry.reason.is_none() {
+            if let (Some(reference), Some(window)) =
+                (camera.sensor_reference, metadata.capture_window)
+            {
+                geometry.sensor_registration = window.register(reference, geometry.declared)?;
+            }
+        }
+        Ok(geometry)
+    }
+
+    /// Fixed header and, only for a mismatch, two bounded count words. No expansion.
+    fn read_type7_geometry(
+        &self,
+        file: &File,
+        declared: FrameDimensions,
+    ) -> Result<Type7GeometryEvidence, DecodeError> {
+        let read = |relative: u32, length: u32| -> Result<u64, DecodeError> {
+            if relative
+                .checked_add(length)
+                .is_none_or(|end| end > self.payload_len)
+            {
+                return Err(DecodeError::InvalidPayloadSpan(
+                    "type-7 header/count outside payload".into(),
+                ));
+            }
+            self.payload_offset
+                .checked_add(u64::from(relative))
+                .ok_or_else(|| DecodeError::InvalidPayloadSpan("type-7 offset overflow".into()))
+        };
+        let bytes = read_array_at::<16>(file, read(0, 16)?)?;
+        let header = mcraw4vulkan_core::read_metadata_header(&bytes)
+            .ok_or_else(|| DecodeError::InvalidMetadata("missing type-7 header".into()))?;
+        let counts =
+            if declared.width > header.encoded_width || declared.height > header.encoded_height {
+                Some([
+                    u32::from_le_bytes(read_array_at::<4>(file, read(header.bits_offset, 4)?)?),
+                    u32::from_le_bytes(read_array_at::<4>(file, read(header.refs_offset, 4)?)?),
+                ])
+            } else {
+                None
+            };
+        Ok(Type7GeometryEvidence {
+            header,
+            payload_len: self.payload_len,
+            counts,
+        })
+    }
+
     pub fn payload_len(&self) -> u32 {
         self.payload_len
     }
@@ -137,12 +224,52 @@ impl ParsedAudioChunk {
 
 // Cached file location for one AUDIO_INDEX payload.
 //
-// PCM range reads use AUDIO_DATA records. AUDIO_INDEX counts and targets are
-// checked against walked audio boundaries; its timing fields remain unused.
+// PCM range reads use AUDIO_DATA records. Some terminal indexes declare only
+// the 16-byte count/base header; payload_end includes the validated pairs.
 #[derive(Debug, Clone, Copy)]
 pub struct ParsedAudioIndex {
     pub payload_offset: u64,
     pub payload_len: u32,
+    pub payload_end: u64,
+}
+
+impl ParsedAudioIndex {
+    fn read(
+        file: &File,
+        item: Item,
+        payload_offset: u64,
+        terminal_boundary: Option<u64>,
+    ) -> Result<Self, DecodeError> {
+        let invalid = |reason| invalid_audio_index(payload_offset, reason);
+        if item.size < 16 {
+            return Err(invalid("truncated index header"));
+        }
+        let raw = read_array_at::<8>(file, payload_offset)?;
+        let count =
+            u64::try_from(i64::from_le_bytes(raw)).map_err(|_| invalid("negative offset count"))?;
+        let payload_end = count
+            .checked_mul(16)
+            .and_then(|bytes| bytes.checked_add(16))
+            .and_then(|len| payload_offset.checked_add(len))
+            .ok_or_else(|| invalid("offset count overflow"))?;
+        if payload_end != item.payload_end
+            && !(item.size == 16 && Some(payload_end) == terminal_boundary)
+        {
+            return Err(invalid("inconsistent offset count/length"));
+        }
+        Ok(Self {
+            payload_offset,
+            payload_len: item.size,
+            payload_end,
+        })
+    }
+}
+
+fn invalid_audio_index(payload_offset: u64, reason: &str) -> DecodeError {
+    DecodeError::InvalidIndex(format!(
+        "AUDIO_INDEX at {}: {reason}",
+        payload_offset - ITEM_HEADER_SIZE,
+    ))
 }
 
 // Parsed .mcraw container with random-access file ownership.
@@ -159,6 +286,7 @@ pub struct ParsedClip {
     audio_chunks: Vec<ParsedAudioChunk>,
     audio_index_items: Vec<ParsedAudioIndex>,
     audio_metadata_jsons: Vec<String>,
+    motion_records: Option<Vec<(u32, u64, u32)>>,
 }
 
 impl ParsedClip {
@@ -181,50 +309,14 @@ impl ParsedClip {
         ))
     }
 
-    /// Fixed header and, only for a mismatch, two bounded count words. No expansion.
-    pub(crate) fn read_type7_geometry(
+    pub(crate) fn frame_geometry(
         &self,
         index: usize,
-        declared: mcraw4vulkan_core::FrameDimensions,
-    ) -> Result<mcraw4vulkan_core::Type7GeometryEvidence, DecodeError> {
-        let frame = self.frame_at_index(index)?;
-        let read = |relative: u32, length: u32| -> Result<u64, DecodeError> {
-            if relative
-                .checked_add(length)
-                .is_none_or(|end| end > frame.payload_len)
-            {
-                return Err(DecodeError::InvalidPayloadSpan(
-                    "type-7 header/count outside payload".into(),
-                ));
-            }
-            frame
-                .payload_offset
-                .checked_add(u64::from(relative))
-                .ok_or_else(|| DecodeError::InvalidPayloadSpan("type-7 offset overflow".into()))
-        };
-        let bytes = read_array_at::<16>(&self.file, read(0, 16)?)?;
-        let header = mcraw4vulkan_core::read_metadata_header(&bytes)
-            .ok_or_else(|| DecodeError::InvalidMetadata("missing type-7 header".into()))?;
-        let counts =
-            if declared.width > header.encoded_width || declared.height > header.encoded_height {
-                Some([
-                    u32::from_le_bytes(read_array_at::<4>(
-                        &self.file,
-                        read(header.bits_offset, 4)?,
-                    )?),
-                    u32::from_le_bytes(read_array_at::<4>(
-                        &self.file,
-                        read(header.refs_offset, 4)?,
-                    )?),
-                ])
-            } else {
-                None
-            };
-        Ok(mcraw4vulkan_core::Type7GeometryEvidence {
-            header,
-            payload_len: frame.payload_len,
-            counts,
-        })
+        metadata: &FrameMetadata,
+        camera: &ContainerMetadata,
+    ) -> Result<ResolvedFrameGeometry, DecodeError> {
+        self.frame_at_index(index)?
+            .resolve_geometry(&self.file, index, metadata, camera)
     }
 
     pub fn file_len(&self) -> u64 {
@@ -267,12 +359,7 @@ impl ParsedClip {
     // compact offsets rather than duplicating each frame's JSON text.
     pub fn read_frame_metadata_json(&self, index: usize) -> Result<String, DecodeError> {
         let frame = self.frame_at_index(index)?;
-        let metadata_len = frame.metadata_len_usize()?;
-
-        let metadata_bytes = read_vec_at(&self.file, frame.metadata_offset, metadata_len)?;
-        String::from_utf8(metadata_bytes).map_err(|_| {
-            DecodeError::UnsupportedFormat("frame metadata is not valid UTF-8".to_string())
-        })
+        frame.read_metadata_json(&self.file)
     }
 
     // Read one compressed frame payload into a reusable caller-owned buffer.
@@ -323,53 +410,16 @@ pub(crate) fn parse_clip_for_display(path: &Path) -> Result<ParsedClip, DecodeEr
 }
 
 fn parse_clip_inner(path: &Path, include_audio_records: bool) -> Result<ParsedClip, DecodeError> {
-    let file = File::open(path).map_err(|err| DecodeError::Io(err.to_string()))?;
-    let file_len = file
-        .metadata()
-        .map_err(|err| DecodeError::Io(err.to_string()))?
-        .len();
-
-    ensure_range(file_len, 0, 8)?;
-    let header = read_header(&file)?;
-    if header.ident != CONTAINER_ID {
-        return Err(DecodeError::UnsupportedFormat(
-            "invalid container id".into(),
-        ));
-    }
-    if header.version != CONTAINER_VERSION {
-        return Err(DecodeError::UnsupportedFormat(format!(
-            "invalid container version: {}",
-            header.version
-        )));
-    }
-
-    let buffer_index = read_buffer_index_from_trailer(&file, file_len)?;
-    let mut frame_offsets = read_buffer_offsets(&file, file_len, buffer_index)?;
-    let item_stream_end = item_stream_end_before_buffer_index_data(&file, file_len, buffer_index)?;
-    let (metadata_item, metadata_cursor) = read_item_at(&file, file_len, 8, 8..item_stream_end)?;
-    require_item_type(
-        metadata_item,
-        ContainerItemType::Metadata,
-        8,
-        "camera metadata",
-    )?;
-    let metadata_bytes = read_vec_at(&file, metadata_cursor, metadata_item.size as usize)?;
-    let container_metadata_json = String::from_utf8(metadata_bytes).map_err(|_| {
-        DecodeError::UnsupportedFormat("container metadata is not valid UTF-8".into())
-    })?;
-    let item_stream_start = metadata_item.payload_end;
-
-    // Validate indexed groups in physical order. Timestamp order is only for
-    // playback and cannot protect the item walk from overlapping/fabricated spans.
-    frame_offsets.sort_by_key(|entry| entry.offset);
-    let mut frames = read_frame_records(
-        &file,
+    let FrameTable {
+        file,
         file_len,
-        item_stream_start..item_stream_end,
-        &frame_offsets,
-    )?;
+        container_metadata_json,
+        offsets,
+        items,
+    } = FrameTable::open(path)?;
+    let mut frames = read_frame_records(&file, file_len, items.clone(), &offsets)?;
     let parsed_audio = if include_audio_records {
-        read_audio_records(&file, file_len, item_stream_start, item_stream_end, &frames)?
+        read_audio_records(&file, file_len, items.start, items.end, &frames)?
     } else {
         ParsedAudioRecords::default()
     };
@@ -387,10 +437,178 @@ fn parse_clip_inner(path: &Path, include_audio_records: bool) -> Result<ParsedCl
         file_len,
         container_metadata_json,
         frames,
+        motion_records: include_audio_records.then_some(parsed_audio.motion),
         audio_chunks: parsed_audio.chunks,
         audio_index_items: parsed_audio.index_items,
         audio_metadata_jsons: parsed_audio.metadata_jsons,
     })
+}
+
+/// Trailer index sorted in physical order. Opening this table does not visit pictures.
+struct FrameTable {
+    file: File,
+    file_len: u64,
+    container_metadata_json: String,
+    offsets: Vec<BufferOffset>,
+    items: Range<u64>,
+}
+
+impl FrameTable {
+    fn open(path: &Path) -> Result<Self, DecodeError> {
+        let file = File::open(path).map_err(|err| DecodeError::Io(err.to_string()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|err| DecodeError::Io(err.to_string()))?
+            .len();
+
+        ensure_range(file_len, 0, 8)?;
+        let header = read_header(&file)?;
+        if header.ident != CONTAINER_ID {
+            return Err(DecodeError::UnsupportedFormat(
+                "invalid container id".into(),
+            ));
+        }
+        if header.version != CONTAINER_VERSION {
+            return Err(DecodeError::UnsupportedFormat(format!(
+                "invalid container version: {}",
+                header.version
+            )));
+        }
+
+        let buffer_index = read_buffer_index_from_trailer(&file, file_len)?;
+        let mut frame_offsets = read_buffer_offsets(&file, file_len, buffer_index)?;
+        let item_stream_end =
+            item_stream_end_before_buffer_index_data(&file, file_len, buffer_index)?;
+        let (metadata_item, metadata_cursor) =
+            read_item_at(&file, file_len, 8, 8..item_stream_end)?;
+        require_item_type(
+            metadata_item,
+            ContainerItemType::Metadata,
+            8,
+            "camera metadata",
+        )?;
+        let metadata_bytes = read_vec_at(&file, metadata_cursor, metadata_item.size as usize)?;
+        let container_metadata_json = String::from_utf8(metadata_bytes).map_err(|_| {
+            DecodeError::UnsupportedFormat("container metadata is not valid UTF-8".into())
+        })?;
+        let item_stream_start = metadata_item.payload_end;
+
+        // Validate indexed groups in physical order. Timestamp order is only for
+        // playback and cannot protect the item walk from overlapping/fabricated spans.
+        frame_offsets.sort_by_key(|entry| entry.offset);
+        Ok(Self {
+            file,
+            file_len,
+            container_metadata_json,
+            offsets: frame_offsets,
+            items: item_stream_start..item_stream_end,
+        })
+    }
+
+    fn midpoint_record(&self) -> Result<ParsedFrame, DecodeError> {
+        if self.offsets.is_empty() {
+            return Err(DecodeError::UnsupportedFormat(
+                "clip contains no frames".into(),
+            ));
+        }
+        // Validate the compact index in memory. Only the selected record and its
+        // physical predecessor require I/O to verify their BUFFER/METADATA bounds.
+        let mut previous = None;
+        for entry in &self.offsets {
+            let offset = u64::try_from(entry.offset)
+                .map_err(|_| DecodeError::InvalidIndex("negative frame offset".into()))?;
+            if offset < self.items.start
+                || offset
+                    .checked_add(2 * ITEM_HEADER_SIZE)
+                    .is_none_or(|end| end > self.items.end)
+                || Some(offset) == previous
+            {
+                return Err(DecodeError::InvalidIndex(
+                    "frame offset outside item stream or duplicated".into(),
+                ));
+            }
+            previous = Some(offset);
+        }
+        let mut playback: Vec<usize> = (0..self.offsets.len()).collect();
+        let (_, &mut physical, _) = playback
+            .select_nth_unstable_by_key(self.offsets.len() / 2, |&i| {
+                (self.offsets[i].timestamp, self.offsets[i].offset)
+            });
+        let end = self
+            .offsets
+            .get(physical + 1)
+            .map_or(self.items.end, |next| next.offset as u64);
+        let group = &self.offsets[physical.saturating_sub(1)..=physical];
+        let mut records =
+            read_frame_records(&self.file, self.file_len, self.items.start..end, group)?;
+        Ok(records
+            .pop()
+            .expect("selected frame is included in this group"))
+    }
+}
+
+/// One selected raw frame and its source metadata, with its original playback position.
+pub struct MidpointFrame {
+    pub frame_number: FrameNumber,
+    pub frame_count: usize,
+    pub camera: ContainerMetadata,
+    pub camera_json: String,
+    pub metadata: FrameMetadata,
+    pub metadata_json: String,
+    pub geometry: ResolvedFrameGeometry,
+    pub payload: Vec<u8>,
+}
+
+impl MidpointFrame {
+    pub fn read(path: &Path) -> Result<Self, DecodeError> {
+        let table = FrameTable::open(path)?;
+        let record = table.midpoint_record()?;
+        let frame_count = table.offsets.len();
+        let frame_number = FrameNumber((frame_count / 2) as u32);
+        let camera = ContainerMetadata::parse(&table.container_metadata_json)?;
+        let metadata_json = record.read_metadata_json(&table.file)?;
+        let metadata = FrameMetadata::parse(&metadata_json)?;
+        let geometry = record.resolve_geometry(&table.file, frame_count / 2, &metadata, &camera)?;
+        if geometry.reason.is_some() {
+            // Incomplete rasters require the clip-wide layout agreement and first-frame
+            // pixel analysis already used by DISPLAY. Read all recovered facts from
+            // that same open handle, including the original index and selected payload.
+            let clip = McrawContainer::open_for_display(path)?;
+            let frame_count = clip.frame_count();
+            let frame_number = FrameNumber((frame_count / 2) as u32);
+            let geometry = clip.resolved_frame_geometry(frame_number)?;
+            let payload = clip.read_video_payload(frame_number)?;
+            clip.validate_payload_geometry(frame_number, &payload)?;
+            return Ok(Self {
+                frame_number,
+                frame_count,
+                geometry,
+                payload,
+                camera: clip.container_metadata().clone(),
+                camera_json: clip.container_metadata_json().to_owned(),
+                metadata: clip.frame_metadata(frame_number)?.clone(),
+                metadata_json: clip.frame_metadata_json(frame_number)?,
+            });
+        }
+
+        let payload = read_vec_at(
+            &table.file,
+            record.payload_offset,
+            record.payload_len_usize()?,
+        )?;
+        mcraw4vulkan_cpu::raw_decoder::validate_resolved_payload(&payload, geometry)
+            .map_err(|e| DecodeError::InvalidPayloadSpan(e.to_string()))?;
+        Ok(Self {
+            frame_number,
+            frame_count,
+            camera,
+            camera_json: table.container_metadata_json,
+            metadata,
+            metadata_json,
+            geometry,
+            payload,
+        })
+    }
 }
 
 fn read_header(file: &File) -> Result<Header, DecodeError> {
@@ -654,6 +872,7 @@ impl UnknownRecordSummary {
 
 #[derive(Debug, Default)]
 struct ParsedAudioRecords {
+    motion: Vec<(u32, u64, u32)>,
     chunks: Vec<ParsedAudioChunk>,
     index_items: Vec<ParsedAudioIndex>,
     metadata_jsons: Vec<String>,
@@ -702,10 +921,17 @@ fn read_audio_records(
             }
         }
         match ContainerItemType::from_u32(item.item_type) {
-            Some(ContainerItemType::AudioIndex) => records.index_items.push(ParsedAudioIndex {
-                payload_offset,
-                payload_len: item.size,
-            }),
+            Some(ContainerItemType::AudioIndex) => {
+                let index = ParsedAudioIndex::read(
+                    file,
+                    item,
+                    payload_offset,
+                    frames.peek().is_none().then_some(end),
+                )?;
+                cursor = index.payload_end;
+                records.index_items.push(index);
+                continue;
+            }
             Some(ContainerItemType::AudioData) => records.chunks.push(ParsedAudioChunk {
                 payload_offset,
                 payload_len: item.size,
@@ -752,7 +978,9 @@ fn read_audio_records(
                 // No payload reads, allocation, telemetry version/count checks,
                 // or unused-index dereferences. Forward acceptance is best effort
                 // within the supported outer format, not semantic validation.
-                if !(8..=13).contains(&item.item_type) {
+                if (8..=13).contains(&item.item_type) {
+                    records.motion.push((item.item_type, cursor, item.size));
+                } else {
                     records.unknown.record(item.item_type);
                 }
             }
@@ -772,31 +1000,31 @@ fn read_audio_records(
 // records, not plausible headers found by seeking into a skipped payload.
 fn validate_audio_indexes(file: &File, records: &ParsedAudioRecords) -> Result<(), DecodeError> {
     for index in &records.index_items {
-        let invalid = |reason: &str| {
-            DecodeError::InvalidIndex(format!(
-                "AUDIO_INDEX at {}: {reason}",
-                index.payload_offset - ITEM_HEADER_SIZE,
-            ))
-        };
-        if index.payload_len < 16 {
-            return Err(invalid("truncated index header"));
+        let invalid = |reason| invalid_audio_index(index.payload_offset, reason);
+        // Both endpoints were checked when reading the count. A header-only
+        // index with pairs must describe every actual PCM record in walk order.
+        let start = index.payload_offset + 16;
+        let external = index.payload_len == 16 && index.payload_end != start;
+        if external && (index.payload_end - start) / 16 != records.chunks.len() as u64 {
+            return Err(invalid(
+                "external count differs from walked AUDIO_DATA count",
+            ));
         }
-        let raw = read_array_at::<16>(file, index.payload_offset)?;
-        let count = u64::try_from(i64::from_le_bytes(raw[..8].try_into().unwrap()))
-            .map_err(|_| invalid("negative offset count"))?;
-        let expected = count
-            .checked_mul(16)
-            .and_then(|n| n.checked_add(16))
-            .ok_or_else(|| invalid("offset count overflow"))?;
-        if expected != u64::from(index.payload_len) {
-            return Err(invalid("inconsistent offset count/length"));
-        }
-        for i in 0..count {
-            // Count-derived length and the entire outer span were checked above.
-            let raw = read_array_at::<16>(file, index.payload_offset + 16 + i * 16)?;
+        for (i, at) in (start..index.payload_end).step_by(16).enumerate() {
+            let raw = read_array_at::<16>(file, at)?;
             let offset = u64::try_from(i64::from_le_bytes(raw[..8].try_into().unwrap()))
                 .map_err(|_| invalid("negative audio offset"))?;
-            if records
+            if external {
+                let chunk = &records.chunks[i];
+                let timestamp = i64::from_le_bytes(raw[8..].try_into().unwrap());
+                if chunk.payload_offset - ITEM_HEADER_SIZE != offset
+                    || chunk.timestamp_ns != Some(timestamp)
+                {
+                    return Err(invalid(
+                        "external entry differs from walked AUDIO_DATA offset/timestamp",
+                    ));
+                }
+            } else if records
                 .chunks
                 .binary_search_by_key(&offset, |chunk| chunk.payload_offset - ITEM_HEADER_SIZE)
                 .is_err()

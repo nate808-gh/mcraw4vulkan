@@ -4,7 +4,6 @@
   <desc id="diagram-description">A left-to-right diagram of the main production image and audio pathways. The .mcraw file has separate metadata, image payload, and audio payload rectangles. The CPU reads camera and frame settings, reads frame data, and prepares decoding. The GPU decodes raw sensor pixels, then the selected workflow follows one of three branches. Display optionally corrects lens shading, rebuilds color, and presents the image on the GPU. DNG optionally corrects lens shading while retaining the raw sensor mosaic, transfers the pixels to the CPU, and packages raw pixels with camera metadata as virtual DNG frames on demand. PIPE prepares linear raw values, optionally corrects lens shading, reconstructs color, encodes original Apple Log and packs 12-bit BT.2020 YUV on the GPU, then transfers frames to the CPU for writing to a stream or file. Blue outlines and arrows represent CPU image work; green represents GPU work. Dashed blue arrows carry image settings and metadata. Gray outlines and arrows represent CPU audio work. When audio is present, the CPU reads recorded samples and track details. Display aligns the sound to video timing and plays it when sound is enabled. DNG and PIPE package the original recorded samples as WAV: a virtual audio file beside the DNG images or a separate audio file beside PIPE video. Audio is not embedded in DNG images or in the raw video stream. Solid arrows carry image or audio data, with arrow color following the stage supplying it. Each output is a separate workflow, not a simultaneous fan-out. CPU image decoding and small supporting operations are omitted.</desc>
 
   <!--
-    Source-checked against the current production code, 2026-09-04.
     Conceptual call graph: boxes group operations, not individual functions.
     Independent workflows share the decode concept, not one running decoder.
 
@@ -14,7 +13,7 @@
       crates/mcraw4vulkan-gpu/src/work_plan.rs — build_vulkan_work_plan_into
     Display:
       crates/mcraw4vulkan/src/display_window.rs — frame_facts, preview_config,
-        render_gpu_frame, render_gpu_frame_with_vignette, present_preview_to
+        render_gpu_frame, render_cpu_frame, present_preview_to
       crates/mcraw4vulkan-render/src/shaders/display_rgb.wgsl
       crates/mcraw4vulkan-display/src/lib.rs — DisplayTexturePresenter
     DNG:
@@ -43,8 +42,8 @@
     Accuracy notes for future edits:
       DNG correction is distinct from PIPE's signed floating-point RAW path.
       DNG retains the Bayer mosaic; white balance and color stay in metadata.
-      Display correction also uses GPU histogram statistics and a small CPU
-      brightness calculation; those supporting operations are omitted here.
+      Display caps white-balanced camera channels before the linear sRGB matrix.
+      The SDR output is clipped and uses the sRGB transfer.
       PIPE's CPU-resolved color transform includes recorded white balance.
       GPU PIPE packs yuv444p12le: BT.2020, original Apple Log, TV range, unity signal
       scale. There is no added display exposure or tone mapping on this branch.

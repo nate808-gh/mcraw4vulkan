@@ -13,11 +13,10 @@ use crate::{
     McrawVulkanWorkPlanRef, McrawVulkanWorkPlanScratch,
 };
 use anyhow::{anyhow, Context, Result};
-use mcraw4vulkan_core::FrameDimensions;
+use mcraw4vulkan_core::{FrameDimensions, Type6Layout};
 use mcraw4vulkan_vignette::{
     FixedPointVignetteInputFacts, GpuUploadedFullResolutionGainMap, GpuVignetteCorrectionParams,
-    GpuVignetteCorrectionStats, GpuVignetteCorrector, GpuVignetteGainMapUpload,
-    GpuVignettePackedU16DispatchInput, PreparedFullResolutionFixedGainMap,
+    GpuVignetteCorrectionStats, GpuVignetteCorrector, GpuVignettePackedU16DispatchInput,
 };
 
 fn has_complete_macroblocks(work_item_count: usize) -> bool {
@@ -139,12 +138,6 @@ impl GpuNoReadbackSlotAllocation {
             .and_then(|value| value.checked_add(self.retained_readback_bytes))
             .context("decoder extra GPU allocation byte count overflow")
     }
-
-    pub fn total_explicit_gpu_bytes(self) -> Result<u64> {
-        self.decoder_extra_gpu_bytes()?
-            .checked_add(self.packed_output_bytes)
-            .context("decoder total explicit GPU allocation byte count overflow")
-    }
 }
 
 // Output from mapped packed-u16 readback callbacks.
@@ -208,30 +201,6 @@ pub struct GpuDecodedPackedU16BufferView<'a> {
     pub pixel_count: usize,
 }
 
-// Downstream GPU work may ask the decode backend to map any readback buffer it
-// encoded into the same command stream. The buffer is owned as a neutral wgpu
-// handle, so this type does not mention render or pipe formats.
-#[derive(Debug, Clone)]
-pub struct GpuExternalReadbackBuffer {
-    pub buffer: wgpu::Buffer,
-    pub mapped_byte_len: u64,
-    pub valid_byte_len: u64,
-}
-
-// Output from the opt-in neutral GPU-stage decode path. The stage payload is
-// caller-defined opaque data returned by the downstream encoder.
-#[derive(Debug, Clone)]
-pub struct GpuMappedGpuStageOutput<T, S> {
-    pub value: T,
-    pub stage: S,
-    pub dimensions: FrameDimensions,
-    pub work_item_count: usize,
-    pub macroblock_count: usize,
-    pub expected_invocations: usize,
-    pub timings: GpuDecodeTimings,
-    pub vignette_stats: Option<GpuVignetteCorrectionStats>,
-}
-
 // Output from the neutral GPU-stage decode path that does not require any
 // downstream readback buffer. This is the preview/display composition hook:
 // decode, optional vignette, and caller-owned GPU work share one command stream,
@@ -282,7 +251,7 @@ pub struct GpuMappedRingFrame {
     pub visible_dimensions: FrameDimensions,
 }
 
-// Summary counters for the profiling-only streaming mapped readback ring.
+// Summary counters for the streaming mapped readback ring.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuMappedRingStats {
     pub submitted_frames: usize,
@@ -291,7 +260,7 @@ pub struct GpuMappedRingStats {
     pub slot_count: usize,
 }
 
-// Output from the profiling-only streaming mapped readback ring.
+// Output from the streaming mapped readback ring.
 //
 // Values are returned in input order. The backend maps each readback buffer,
 // lets the caller consume the mapped bytes, unmaps the slot, and then reuses the
@@ -335,13 +304,13 @@ impl GpuDecodeScratch {
         &'a mut self,
         raw_payload: &[u8],
         visible_dimensions: FrameDimensions,
-        row_stride: u32,
+        layout: Type6Layout,
     ) -> Result<GpuPreparedType6WorkPlan<'a>> {
         let started = Instant::now();
         let build_stats = build_legacy_raw16_gpu_work_plan_into(
             raw_payload,
             visible_dimensions,
-            row_stride,
+            layout,
             &mut self.legacy_raw16_work_plan,
         )
         .context("failed to build reusable submitted type-6 GPU work plan")?;
@@ -353,7 +322,8 @@ impl GpuDecodeScratch {
             scratch_grow_count: build_stats.scratch_grow_count,
             build_elapsed: started.elapsed(),
             visible_dimensions,
-            row_stride,
+            payload_len: raw_payload.len(),
+            layout,
         })
     }
 }
@@ -377,30 +347,11 @@ pub struct GpuPreparedType6WorkPlan<'a> {
     scratch_grow_count: u64,
     build_elapsed: Duration,
     visible_dimensions: FrameDimensions,
-    row_stride: u32,
+    payload_len: usize,
+    layout: Type6Layout,
 }
 
 impl GpuPreparedType6WorkPlan<'_> {
-    pub fn block_count(self) -> usize {
-        self.blocks.len()
-    }
-
-    pub fn block_capacity(self) -> usize {
-        self.blocks_capacity
-    }
-
-    pub fn reused_scratch(self) -> bool {
-        self.reused_scratch
-    }
-
-    pub fn scratch_grow_count(self) -> u64 {
-        self.scratch_grow_count
-    }
-
-    pub fn build_elapsed(self) -> Duration {
-        self.build_elapsed
-    }
-
     fn allocation_stats(self) -> GpuWorkPlanAllocationStats {
         let blocks_len = usize_to_u64_saturating(self.blocks.len());
         let blocks_capacity = usize_to_u64_saturating(self.blocks_capacity);
@@ -424,28 +375,6 @@ impl GpuPreparedType6WorkPlan<'_> {
 pub struct GpuPreparedType7WorkPlan<'a> {
     work_plan: McrawVulkanWorkPlanRef<'a>,
     build_elapsed: Duration,
-}
-
-impl GpuPreparedType7WorkPlan<'_> {
-    pub fn block_count(self) -> usize {
-        self.work_plan.block_count()
-    }
-
-    pub fn block_capacity(self) -> usize {
-        self.work_plan.blocks_capacity
-    }
-
-    pub fn reused_scratch(self) -> bool {
-        self.work_plan.build_stats.reused_scratch
-    }
-
-    pub fn scratch_grow_count(self) -> u64 {
-        self.work_plan.build_stats.grow_count
-    }
-
-    pub fn build_elapsed(self) -> Duration {
-        self.build_elapsed
-    }
 }
 
 // CPU-side timing and byte-count diagnostics for one GPU decode call.
@@ -860,13 +789,6 @@ struct GpuMappedDispatchWithVignetteResult<T> {
     vignette_stats: Option<GpuVignetteCorrectionStats>,
 }
 
-struct GpuMappedGpuStageDispatchWithVignetteResult<T, S> {
-    value: T,
-    stage: S,
-    timings: GpuDispatchTimings,
-    vignette_stats: Option<GpuVignetteCorrectionStats>,
-}
-
 struct GpuNoReadbackGpuStageDispatchWithVignetteResult<S> {
     stage: S,
     timings: GpuDispatchTimings,
@@ -1165,16 +1087,6 @@ impl GpuDecodeBackend {
         &self.queue
     }
 
-    pub fn no_readback_slot_allocation_snapshot(
-        &self,
-        slot_index: usize,
-    ) -> GpuNoReadbackSlotAllocation {
-        self.pipeline_slots
-            .get(slot_index)
-            .map(ReusableGpuBuffers::allocation_snapshot)
-            .unwrap_or_default()
-    }
-
     /// Returns the first retained decoder allocation that would violate a
     /// caller's requirement to take ownership of a pristine backend.
     ///
@@ -1197,22 +1109,6 @@ impl GpuDecodeBackend {
             })
     }
 
-    pub fn prospective_type7_no_readback_slot_allocation(
-        &self,
-        slot_index: usize,
-        raw_payload: &[u8],
-        visible_dimensions: FrameDimensions,
-    ) -> Result<GpuNoReadbackSlotAllocation> {
-        let work_plan = build_vulkan_work_plan(raw_payload, visible_dimensions)
-            .context("failed to build type-7 allocation preflight work plan")?;
-        self.prospective_no_readback_slot_allocation(
-            slot_index,
-            raw_payload,
-            work_plan.blocks.len(),
-            visible_dimensions,
-        )
-    }
-
     pub fn prospective_prepared_type7_no_readback_slot_allocation(
         &self,
         slot_index: usize,
@@ -1232,30 +1128,12 @@ impl GpuDecodeBackend {
         )
     }
 
-    pub fn prospective_type6_no_readback_slot_allocation(
-        &self,
-        slot_index: usize,
-        raw_payload: &[u8],
-        visible_dimensions: FrameDimensions,
-        row_stride: u32,
-    ) -> Result<GpuNoReadbackSlotAllocation> {
-        let work_plan =
-            build_legacy_raw16_gpu_work_plan(raw_payload, visible_dimensions, row_stride)
-                .context("failed to build type-6 allocation preflight work plan")?;
-        self.prospective_no_readback_slot_allocation(
-            slot_index,
-            raw_payload,
-            work_plan.blocks.len(),
-            visible_dimensions,
-        )
-    }
-
     pub fn prospective_prepared_type6_no_readback_slot_allocation(
         &self,
         slot_index: usize,
         raw_payload: &[u8],
         visible_dimensions: FrameDimensions,
-        row_stride: u32,
+        layout: Type6Layout,
         prepared: GpuPreparedType6WorkPlan<'_>,
     ) -> Result<GpuNoReadbackSlotAllocation> {
         anyhow::ensure!(
@@ -1263,8 +1141,8 @@ impl GpuDecodeBackend {
             "prepared type-6 visible dimensions do not match allocation request"
         );
         anyhow::ensure!(
-            prepared.row_stride == row_stride,
-            "prepared type-6 row stride does not match allocation request"
+            prepared.layout == layout && prepared.payload_len == raw_payload.len(),
+            "prepared type-6 layout or payload extent does not match allocation request"
         );
         self.prospective_no_readback_slot_allocation(
             slot_index,
@@ -1338,29 +1216,6 @@ impl GpuDecodeBackend {
     pub fn create_vignette_corrector(&self) -> Result<GpuVignetteCorrector> {
         GpuVignetteCorrector::new(&self.device)
             .map_err(|error| anyhow!("failed to create GPU vignette corrector: {error}"))
-    }
-
-    // Upload a prepared full-resolution gain map once for reuse by opt-in
-    // vignette decode calls. This method does not parse metadata or build the
-    // gain map; callers provide the already-prepared typed representation.
-    pub fn upload_vignette_gain_map(
-        &self,
-        corrector: &GpuVignetteCorrector,
-        gain_map: &PreparedFullResolutionFixedGainMap,
-    ) -> Result<GpuUploadedFullResolutionGainMap> {
-        corrector
-            .upload_full_resolution_gain_map(&self.device, &self.queue, gain_map)
-            .map_err(|error| anyhow!("failed to upload GPU vignette gain map: {error}"))
-    }
-
-    pub fn upload_vignette_gain_map_with_timings(
-        &self,
-        corrector: &GpuVignetteCorrector,
-        gain_map: &PreparedFullResolutionFixedGainMap,
-    ) -> Result<GpuVignetteGainMapUpload> {
-        corrector
-            .upload_full_resolution_gain_map_with_timings(&self.device, &self.queue, gain_map)
-            .map_err(|error| anyhow!("failed to upload GPU vignette gain map: {error}"))
     }
 
     pub fn upload_compact_vignette_gain_map(
@@ -1497,13 +1352,13 @@ impl GpuDecodeBackend {
         })
     }
 
-    // Decode legacy compressionType 6 raw16 binned payload blocks directly on
+    // Decode legacy compressionType 6 raw16 payload blocks directly on
     // the GPU into the same canonical packed-u16 Bayer sink contract as type 7.
     pub fn decode_legacy_raw16_payload_to_canonical_bayer_u16_mapped<T, F>(
         &mut self,
         raw_payload: &[u8],
         visible_dimensions: FrameDimensions,
-        row_stride: u32,
+        layout: Type6Layout,
         consume_mapped_pixels: F,
     ) -> Result<GpuMappedPackedU16Output<T>>
     where
@@ -1512,7 +1367,7 @@ impl GpuDecodeBackend {
         let output = self.decode_legacy_raw16_payload_to_canonical_bayer_u16_mapped_with_vignette(
             raw_payload,
             visible_dimensions,
-            row_stride,
+            layout,
             None,
             consume_mapped_pixels,
         )?;
@@ -1527,14 +1382,14 @@ impl GpuDecodeBackend {
         })
     }
 
-    // Decode legacy compressionType 6 raw16 binned payload blocks directly on
+    // Decode legacy compressionType 6 raw16 payload blocks directly on
     // the GPU, optionally apply the common full-resolution vignette stage, then
     // expose mapped little-endian Bayer bytes to sink builders.
     pub fn decode_legacy_raw16_payload_to_canonical_bayer_u16_mapped_with_vignette<T, F>(
         &mut self,
         raw_payload: &[u8],
         visible_dimensions: FrameDimensions,
-        row_stride: u32,
+        layout: Type6Layout,
         vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
         consume_mapped_pixels: F,
     ) -> Result<GpuMappedPackedU16WithVignetteOutput<T>>
@@ -1542,9 +1397,8 @@ impl GpuDecodeBackend {
         F: FnOnce(&[u8]) -> Result<T>,
     {
         let work_plan_start = Instant::now();
-        let work_plan =
-            build_legacy_raw16_gpu_work_plan(raw_payload, visible_dimensions, row_stride)
-                .context("failed to build legacy raw16 GPU work plan")?;
+        let work_plan = build_legacy_raw16_gpu_work_plan(raw_payload, visible_dimensions, layout)
+            .context("failed to build legacy raw16 GPU work plan")?;
         let work_plan_elapsed = work_plan_start.elapsed();
 
         let pixel_count = visible_dimensions
@@ -1766,148 +1620,6 @@ impl GpuDecodeBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn decode_raw_payload_packed_u16_gpu_stage_mapped_with_vignette<T, S, E, C>(
-        &mut self,
-        raw_payload: &[u8],
-        visible_dimensions: FrameDimensions,
-        vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
-        encode_gpu_stage: E,
-        consume_mapped_readback: C,
-    ) -> Result<GpuMappedGpuStageOutput<T, S>>
-    where
-        E: FnOnce(
-            &wgpu::Device,
-            &wgpu::Queue,
-            &mut wgpu::CommandEncoder,
-            GpuDecodedPackedU16BufferView<'_>,
-        ) -> Result<(S, GpuExternalReadbackBuffer)>,
-        C: FnOnce(&[u8]) -> Result<T>,
-    {
-        let work_plan_start = Instant::now();
-        let work_plan = build_vulkan_work_plan(raw_payload, visible_dimensions)
-            .context("failed to build GPU-stage packed Vulkan GPU work plan")?;
-        let work_plan_elapsed = work_plan_start.elapsed();
-
-        let pixel_count = visible_dimensions
-            .pixel_count()
-            .context("visible frame dimensions do not fit in usize")?;
-        let packed_output_layout = GpuOutputLayout::PackedU16Samples;
-        let packed_u16_pipeline = &self.packed_u16_pipeline;
-
-        let dispatch_result = run_mcraw_gpu_dispatch_packed_u16_mapped_with_gpu_stage(
-            &self.device,
-            &self.queue,
-            packed_u16_pipeline,
-            &mut self.buffers,
-            raw_payload,
-            &work_plan.blocks,
-            pixel_count,
-            visible_dimensions.width,
-            visible_dimensions.height,
-            self.limits.max_compute_workgroups_per_dimension,
-            packed_output_layout,
-            vignette_correction,
-            visible_dimensions,
-            encode_gpu_stage,
-            consume_mapped_readback,
-        )?;
-
-        let macroblock_count = work_plan.blocks.len() / MCRAW_DESCRIPTORS_PER_MACROBLOCK as usize;
-        let expected_invocations = expected_invocations_for_packed_output(macroblock_count)?;
-
-        let gpu_total_without_consumer =
-            work_plan_elapsed.saturating_add(dispatch_result.timings.total);
-
-        Ok(GpuMappedGpuStageOutput {
-            value: dispatch_result.value,
-            stage: dispatch_result.stage,
-            dimensions: visible_dimensions,
-            work_item_count: work_plan.blocks.len(),
-            macroblock_count,
-            expected_invocations,
-            timings: GpuDecodeTimings::from_work_plan_dispatch(
-                &work_plan,
-                work_plan_elapsed,
-                dispatch_result.timings,
-                gpu_total_without_consumer,
-            ),
-            vignette_stats: dispatch_result.vignette_stats,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn decode_raw_payload_packed_u16_gpu_stage_mapped_with_vignette_with_scratch<T, S, E, C>(
-        &mut self,
-        raw_payload: &[u8],
-        visible_dimensions: FrameDimensions,
-        vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
-        scratch: &mut GpuDecodeScratch,
-        encode_gpu_stage: E,
-        consume_mapped_readback: C,
-    ) -> Result<GpuMappedGpuStageOutput<T, S>>
-    where
-        E: FnOnce(
-            &wgpu::Device,
-            &wgpu::Queue,
-            &mut wgpu::CommandEncoder,
-            GpuDecodedPackedU16BufferView<'_>,
-        ) -> Result<(S, GpuExternalReadbackBuffer)>,
-        C: FnOnce(&[u8]) -> Result<T>,
-    {
-        let work_plan_start = Instant::now();
-        let work_plan =
-            build_vulkan_work_plan_into(raw_payload, visible_dimensions, &mut scratch.work_plan)
-                .context("failed to build scratch GPU-stage packed Vulkan GPU work plan")?;
-        let work_plan_elapsed = work_plan_start.elapsed();
-
-        let pixel_count = visible_dimensions
-            .pixel_count()
-            .context("visible frame dimensions do not fit in usize")?;
-        let packed_output_layout = GpuOutputLayout::PackedU16Samples;
-        let packed_u16_pipeline = &self.packed_u16_pipeline;
-
-        let dispatch_result = run_mcraw_gpu_dispatch_packed_u16_mapped_with_gpu_stage(
-            &self.device,
-            &self.queue,
-            packed_u16_pipeline,
-            &mut self.buffers,
-            raw_payload,
-            work_plan.blocks,
-            pixel_count,
-            visible_dimensions.width,
-            visible_dimensions.height,
-            self.limits.max_compute_workgroups_per_dimension,
-            packed_output_layout,
-            vignette_correction,
-            visible_dimensions,
-            encode_gpu_stage,
-            consume_mapped_readback,
-        )?;
-
-        let macroblock_count = work_plan.blocks.len() / MCRAW_DESCRIPTORS_PER_MACROBLOCK as usize;
-        let expected_invocations = expected_invocations_for_packed_output(macroblock_count)?;
-
-        let gpu_total_without_consumer =
-            work_plan_elapsed.saturating_add(dispatch_result.timings.total);
-
-        Ok(GpuMappedGpuStageOutput {
-            value: dispatch_result.value,
-            stage: dispatch_result.stage,
-            dimensions: visible_dimensions,
-            work_item_count: work_plan.blocks.len(),
-            macroblock_count,
-            expected_invocations,
-            timings: GpuDecodeTimings::from_work_plan_ref_dispatch(
-                work_plan,
-                work_plan_elapsed,
-                dispatch_result.timings,
-                gpu_total_without_consumer,
-            ),
-            vignette_stats: dispatch_result.vignette_stats,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn decode_raw_payload_packed_u16_gpu_stage_no_readback_with_vignette<S, E>(
         &mut self,
         raw_payload: &[u8],
@@ -1978,7 +1690,7 @@ impl GpuDecodeBackend {
         &mut self,
         raw_payload: &[u8],
         visible_dimensions: FrameDimensions,
-        row_stride: u32,
+        layout: Type6Layout,
         vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
         encode_gpu_stage: E,
     ) -> Result<GpuNoReadbackGpuStageOutput<S>>
@@ -1991,9 +1703,8 @@ impl GpuDecodeBackend {
         ) -> Result<S>,
     {
         let work_plan_start = Instant::now();
-        let work_plan =
-            build_legacy_raw16_gpu_work_plan(raw_payload, visible_dimensions, row_stride)
-                .context("failed to build no-readback legacy raw16 GPU work plan")?;
+        let work_plan = build_legacy_raw16_gpu_work_plan(raw_payload, visible_dimensions, layout)
+            .context("failed to build no-readback legacy raw16 GPU work plan")?;
         let work_plan_elapsed = work_plan_start.elapsed();
 
         let pixel_count = visible_dimensions
@@ -2042,48 +1753,6 @@ impl GpuDecodeBackend {
         })
     }
 
-    /// Submit one legacy/type-6 RAW16 frame into a reusable backend slot.
-    ///
-    /// This is the nonblocking counterpart of
-    /// [`Self::decode_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_with_vignette`].
-    /// The same slot may be reused immediately after
-    /// submit only when every later command is submitted to this same ordered
-    /// queue and the consumer has copied its result into independently retained
-    /// storage. Otherwise the selected slot must not be reused until
-    /// `submission_index` completes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn submit_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_slot_with_vignette<S, E>(
-        &mut self,
-        slot_index: usize,
-        raw_payload: &[u8],
-        visible_dimensions: FrameDimensions,
-        row_stride: u32,
-        vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
-        encode_gpu_stage: E,
-    ) -> Result<GpuSubmittedNoReadbackGpuStageOutput<S>>
-    where
-        E: FnOnce(
-            &wgpu::Device,
-            &wgpu::Queue,
-            &mut wgpu::CommandEncoder,
-            GpuDecodedPackedU16BufferView<'_>,
-        ) -> Result<S>,
-    {
-        let mut scratch = GpuDecodeScratch::new();
-        let prepared = scratch
-            .prepare_type6(raw_payload, visible_dimensions, row_stride)
-            .context("failed to prepare submitted no-readback legacy raw16 GPU work plan")?;
-        self.submit_prepared_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_slot_with_vignette(
-            slot_index,
-            raw_payload,
-            visible_dimensions,
-            row_stride,
-            prepared,
-            vignette_correction,
-            encode_gpu_stage,
-        )
-    }
-
     /// Submit one type-6 frame using a caller-owned checked descriptor plan.
     ///
     /// The same [`GpuPreparedType6WorkPlan`] may first be passed to
@@ -2098,7 +1767,7 @@ impl GpuDecodeBackend {
         slot_index: usize,
         raw_payload: &[u8],
         visible_dimensions: FrameDimensions,
-        row_stride: u32,
+        layout: Type6Layout,
         prepared: GpuPreparedType6WorkPlan<'_>,
         vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
         encode_gpu_stage: E,
@@ -2116,8 +1785,8 @@ impl GpuDecodeBackend {
             "prepared type-6 visible dimensions do not match submitted frame"
         );
         anyhow::ensure!(
-            prepared.row_stride == row_stride,
-            "prepared type-6 row stride does not match submitted frame"
+            prepared.layout == layout && prepared.payload_len == raw_payload.len(),
+            "prepared type-6 layout or payload extent does not match submitted frame"
         );
 
         let pixel_count = visible_dimensions
@@ -2170,155 +1839,6 @@ impl GpuDecodeBackend {
                 gpu_total_without_wait,
             ),
             vignette_stats: dispatch_result.vignette_stats,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn cpu_decoded_bayer_u16_gpu_stage_no_readback_with_vignette<S, E>(
-        &mut self,
-        decoded_pixel_bytes_le: &[u8],
-        visible_dimensions: FrameDimensions,
-        vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
-        encode_gpu_stage: E,
-    ) -> Result<GpuNoReadbackGpuStageOutput<S>>
-    where
-        E: FnOnce(
-            &wgpu::Device,
-            &wgpu::Queue,
-            &mut wgpu::CommandEncoder,
-            GpuDecodedPackedU16BufferView<'_>,
-        ) -> Result<S>,
-    {
-        let total_start = Instant::now();
-        let pixel_count = visible_dimensions
-            .pixel_count()
-            .context("visible frame dimensions do not fit in usize")?;
-        anyhow::ensure!(
-            pixel_count > 0,
-            "visible frame dimensions contain zero pixels"
-        );
-        let exact_pixel_byte_len = pixel_count
-            .checked_mul(std::mem::size_of::<u16>())
-            .context("CPU-decoded Bayer U16 byte length overflow")?;
-        anyhow::ensure!(
-            decoded_pixel_bytes_le.len() >= exact_pixel_byte_len,
-            "CPU-decoded Bayer U16 bytes are too short: expected at least {}, got {}",
-            exact_pixel_byte_len,
-            decoded_pixel_bytes_le.len()
-        );
-
-        let output_layout = GpuOutputLayout::PackedU16Samples;
-        let output_byte_len = byte_len_for_output_layout(pixel_count, output_layout)?;
-        let output_byte_len_usize =
-            usize::try_from(output_byte_len).context("GPU output byte length overflows usize")?;
-
-        let input_bytes = if output_byte_len_usize == exact_pixel_byte_len {
-            Cow::Borrowed(&decoded_pixel_bytes_le[..exact_pixel_byte_len])
-        } else {
-            let mut padded = vec![0_u8; output_byte_len_usize];
-            padded[..exact_pixel_byte_len]
-                .copy_from_slice(&decoded_pixel_bytes_le[..exact_pixel_byte_len]);
-            Cow::Owned(padded)
-        };
-
-        let buffer_ensure_start = Instant::now();
-        self.buffers
-            .ensure_for_cpu_decoded_upload(&self.device, output_byte_len);
-        let buffer_ensure_elapsed = buffer_ensure_start.elapsed();
-
-        let upload_start = Instant::now();
-        let output_buffer = &self
-            .buffers
-            .output
-            .as_ref()
-            .context("CPU-decoded Bayer U16 GPU-stage buffer was not allocated")?
-            .buffer;
-        self.queue
-            .write_buffer(output_buffer, 0, input_bytes.as_ref());
-        let upload_elapsed = upload_start.elapsed();
-
-        let encode_submit_start = Instant::now();
-        let command_encoder_create_start = Instant::now();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("MCRAW CPU-decoded Bayer U16 GPU-stage command encoder"),
-            });
-        let command_encoder_create_elapsed = command_encoder_create_start.elapsed();
-
-        let mut vignette_stats = None;
-        let mut vignette_encode_elapsed = Duration::ZERO;
-        let stage = if let Some(correction) = vignette_correction {
-            let vignette_encode_start = Instant::now();
-            let dispatch = correction
-                .corrector
-                .dispatch_packed_u16(GpuVignettePackedU16DispatchInput {
-                    device: &self.device,
-                    queue: &self.queue,
-                    encoder: &mut encoder,
-                    input_buffer: output_buffer,
-                    input_buffer_bytes: output_byte_len,
-                    uploaded_gain_map: correction.uploaded_gain_map,
-                    params: correction.params,
-                })
-                .context(
-                    "failed to dispatch GPU vignette correction for CPU-decoded Bayer U16 frame",
-                )?;
-            vignette_encode_elapsed = vignette_encode_start.elapsed();
-            vignette_stats = Some(dispatch.stats);
-            encode_gpu_stage(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                GpuDecodedPackedU16BufferView {
-                    buffer: dispatch.output.buffer(),
-                    byte_len: output_byte_len,
-                    dimensions: visible_dimensions,
-                    pixel_count,
-                },
-            )?
-        } else {
-            encode_gpu_stage(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                GpuDecodedPackedU16BufferView {
-                    buffer: output_buffer,
-                    byte_len: output_byte_len,
-                    dimensions: visible_dimensions,
-                    pixel_count,
-                },
-            )?
-        };
-
-        let command_finish_submit_start = Instant::now();
-        self.queue.submit(Some(encoder.finish()));
-        let command_finish_submit_elapsed = command_finish_submit_start.elapsed();
-        let encode_submit_elapsed = encode_submit_start.elapsed();
-        self.device.poll(wgpu::Maintain::Wait);
-
-        let timings = GpuDecodeTimings {
-            raw_payload_bytes: u64::try_from(exact_pixel_byte_len).unwrap_or(u64::MAX),
-            output_bytes: output_byte_len,
-            cpu_prepare: buffer_ensure_elapsed,
-            buffer_ensure: buffer_ensure_elapsed,
-            upload: upload_elapsed,
-            command_encoder_create: command_encoder_create_elapsed,
-            vignette_encode: vignette_encode_elapsed,
-            command_finish_submit: command_finish_submit_elapsed,
-            encode_submit: encode_submit_elapsed,
-            total: total_start.elapsed(),
-            ..GpuDecodeTimings::default()
-        };
-
-        Ok(GpuNoReadbackGpuStageOutput {
-            stage,
-            dimensions: visible_dimensions,
-            work_item_count: 0,
-            macroblock_count: 0,
-            expected_invocations: 0,
-            timings,
-            vignette_stats,
         })
     }
 
@@ -2549,7 +2069,7 @@ impl GpuDecodeBackend {
         &mut self,
         raw_payload: &[u8],
         visible_dimensions: FrameDimensions,
-        row_stride: u32,
+        layout: Type6Layout,
         vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
         _scratch: &mut GpuDecodeScratch,
         encode_gpu_stage: E,
@@ -2565,90 +2085,10 @@ impl GpuDecodeBackend {
         self.decode_legacy_raw16_payload_packed_u16_gpu_stage_no_readback_with_vignette(
             raw_payload,
             visible_dimensions,
-            row_stride,
+            layout,
             vignette_correction,
             encode_gpu_stage,
         )
-    }
-
-    /// Submit one type-7 frame into a reusable backend slot.
-    ///
-    /// The same slot may be reused immediately after
-    /// submit only when every later command is submitted to this same ordered
-    /// queue and the consumer has copied its result into independently retained
-    /// storage. Otherwise the selected slot must not be reused until
-    /// `submission_index` completes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn submit_raw_payload_packed_u16_gpu_stage_no_readback_slot_with_vignette<S, E>(
-        &mut self,
-        slot_index: usize,
-        raw_payload: &[u8],
-        visible_dimensions: FrameDimensions,
-        vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
-        encode_gpu_stage: E,
-    ) -> Result<GpuSubmittedNoReadbackGpuStageOutput<S>>
-    where
-        E: FnOnce(
-            &wgpu::Device,
-            &wgpu::Queue,
-            &mut wgpu::CommandEncoder,
-            GpuDecodedPackedU16BufferView<'_>,
-        ) -> Result<S>,
-    {
-        let work_plan_start = Instant::now();
-        let work_plan = build_vulkan_work_plan(raw_payload, visible_dimensions).context(
-            "failed to build submitted no-readback GPU-stage packed Vulkan GPU work plan",
-        )?;
-        let work_plan_elapsed = work_plan_start.elapsed();
-
-        let pixel_count = visible_dimensions
-            .pixel_count()
-            .context("visible frame dimensions do not fit in usize")?;
-        let packed_output_layout = GpuOutputLayout::PackedU16Samples;
-        let packed_u16_pipeline = &self.packed_u16_pipeline;
-        ensure_pipeline_slot_count(&mut self.pipeline_slots, slot_index + 1);
-        let slot_buffers = self
-            .pipeline_slots
-            .get_mut(slot_index)
-            .context("GPU no-readback slot was not allocated")?;
-
-        let dispatch_result = submit_mcraw_gpu_dispatch_packed_u16_no_readback_with_gpu_stage(
-            &self.device,
-            &self.queue,
-            packed_u16_pipeline,
-            slot_buffers,
-            raw_payload,
-            &work_plan.blocks,
-            pixel_count,
-            visible_dimensions.width,
-            visible_dimensions.height,
-            self.limits.max_compute_workgroups_per_dimension,
-            packed_output_layout,
-            vignette_correction,
-            visible_dimensions,
-            encode_gpu_stage,
-        )?;
-
-        let macroblock_count = work_plan.blocks.len() / MCRAW_DESCRIPTORS_PER_MACROBLOCK as usize;
-        let expected_invocations = expected_invocations_for_packed_output(macroblock_count)?;
-        let gpu_total_without_wait =
-            work_plan_elapsed.saturating_add(dispatch_result.timings.total);
-
-        Ok(GpuSubmittedNoReadbackGpuStageOutput {
-            stage: dispatch_result.stage,
-            submission_index: dispatch_result.submission_index,
-            dimensions: visible_dimensions,
-            work_item_count: work_plan.blocks.len(),
-            macroblock_count,
-            expected_invocations,
-            timings: GpuDecodeTimings::from_work_plan_dispatch(
-                &work_plan,
-                work_plan_elapsed,
-                dispatch_result.timings,
-                gpu_total_without_wait,
-            ),
-            vignette_stats: dispatch_result.vignette_stats,
-        })
     }
 
     /// Submit one type-7 frame using a caller-owned checked descriptor plan.
@@ -2870,7 +2310,6 @@ impl GpuDecodeBackend {
                 packed_u16_pipeline,
                 &mut self.pipeline_slots[slot_index],
                 slot_index,
-                input_index,
                 frame.frame_index,
                 &frame.raw_payload,
                 &work_plan.blocks,
@@ -2915,116 +2354,6 @@ impl GpuDecodeBackend {
             vignette_stats,
             stats,
         })
-    }
-    // Decode a batch through a small in-flight slot ring.
-    //
-    // Each in-flight slot owns independent GPU buffers so later frame
-    // submissions cannot overwrite resources still needed by older submissions.
-    // The callback consumes mapped little-endian packed-u16 bytes before each
-    // slot is unmapped and returned to the idle pool.
-    pub fn decode_raw_payloads_packed_u16_mapped_in_flight<T, F>(
-        &mut self,
-        inputs: &[GpuMappedBatchInput<'_>],
-        pipeline_depth: usize,
-        mut consume_mapped_pixels: F,
-    ) -> Result<Vec<GpuMappedPackedU16Output<T>>>
-    where
-        F: FnMut(usize, &[u8]) -> Result<T>,
-    {
-        if inputs.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let slot_count = pipeline_depth.max(1).min(inputs.len());
-        ensure_pipeline_slot_count(&mut self.pipeline_slots, slot_count);
-
-        let mut idle_slots: VecDeque<usize> = (0..slot_count).collect();
-        let mut pending: VecDeque<PendingMappedDispatch> = VecDeque::new();
-        let mut completed: Vec<(usize, GpuMappedPackedU16Output<T>)> =
-            Vec::with_capacity(inputs.len());
-
-        for (input_index, input) in inputs.iter().enumerate() {
-            if idle_slots.is_empty() {
-                let oldest = pending
-                    .pop_front()
-                    .context("in-flight queue was empty while no slots were idle")?;
-                let slot_index = oldest.slot_index;
-                let oldest_input_index = oldest.input_index;
-                let output = finish_mcraw_gpu_dispatch_mapped_in_flight(
-                    &self.device,
-                    &mut self.pipeline_slots[slot_index],
-                    oldest,
-                    &mut consume_mapped_pixels,
-                )?;
-                let (output, _) = output;
-                completed.push((oldest_input_index, output));
-                idle_slots.push_back(slot_index);
-            }
-
-            let slot_index = idle_slots
-                .pop_front()
-                .context("no idle GPU pipeline slot was available")?;
-
-            let work_plan_start = Instant::now();
-            let work_plan = build_vulkan_work_plan(input.raw_payload, input.visible_dimensions)
-                .context("failed to build in-flight mapped packed Vulkan GPU work plan")?;
-            let work_plan_elapsed = work_plan_start.elapsed();
-
-            let pixel_count = input
-                .visible_dimensions
-                .pixel_count()
-                .context("visible frame dimensions do not fit in usize")?;
-
-            let macroblock_count =
-                work_plan.blocks.len() / MCRAW_DESCRIPTORS_PER_MACROBLOCK as usize;
-            let packed_output_layout = GpuOutputLayout::PackedU16Samples;
-            let packed_u16_pipeline = &self.packed_u16_pipeline;
-            let expected_invocations = expected_invocations_for_packed_output(macroblock_count)?;
-
-            let pending_dispatch = submit_mcraw_gpu_dispatch_mapped_in_flight(
-                &self.device,
-                &self.queue,
-                packed_u16_pipeline,
-                &mut self.pipeline_slots[slot_index],
-                slot_index,
-                input_index,
-                input.frame_index,
-                input.raw_payload,
-                &work_plan.blocks,
-                pixel_count,
-                input.visible_dimensions.width,
-                input.visible_dimensions.height,
-                self.limits.max_compute_workgroups_per_dimension,
-                packed_output_layout,
-                work_plan_elapsed,
-                GpuWorkPlanAllocationStats::from_work_plan(&work_plan),
-                input.visible_dimensions,
-                work_plan.blocks.len(),
-                macroblock_count,
-                expected_invocations,
-                None,
-            )?;
-
-            pending.push_back(pending_dispatch);
-        }
-
-        while let Some(oldest) = pending.pop_front() {
-            let slot_index = oldest.slot_index;
-            let input_index = oldest.input_index;
-            let output = finish_mcraw_gpu_dispatch_mapped_in_flight(
-                &self.device,
-                &mut self.pipeline_slots[slot_index],
-                oldest,
-                &mut consume_mapped_pixels,
-            )?;
-            let (output, _) = output;
-            completed.push((input_index, output));
-            idle_slots.push_back(slot_index);
-        }
-
-        completed.sort_by_key(|(input_index, _)| *input_index);
-
-        Ok(completed.into_iter().map(|(_, output)| output).collect())
     }
 }
 
@@ -3835,304 +3164,6 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_mcraw_gpu_dispatch_packed_u16_mapped_with_gpu_stage<T, S, E, C>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &wgpu::ComputePipeline,
-    buffers: &mut ReusableGpuBuffers,
-    raw_payload: &[u8],
-    work_items: &[McrawVulkanBlockWorkItem],
-    pixel_count: usize,
-    visible_width: u32,
-    visible_height: u32,
-    max_compute_workgroups_per_dimension: u32,
-    output_layout: GpuOutputLayout,
-    vignette_correction: Option<OptionalGpuVignetteCorrection<'_>>,
-    visible_dimensions: FrameDimensions,
-    encode_gpu_stage: E,
-    consume_mapped_readback: C,
-) -> Result<GpuMappedGpuStageDispatchWithVignetteResult<T, S>>
-where
-    E: FnOnce(
-        &wgpu::Device,
-        &wgpu::Queue,
-        &mut wgpu::CommandEncoder,
-        GpuDecodedPackedU16BufferView<'_>,
-    ) -> Result<(S, GpuExternalReadbackBuffer)>,
-    C: FnOnce(&[u8]) -> Result<T>,
-{
-    let total_start = Instant::now();
-
-    let cpu_prepare_start = Instant::now();
-
-    let cpu_staging_serialize_start = Instant::now();
-    let upload_byte_counts = prepare_upload_staging(raw_payload, work_items, buffers)?;
-    let cpu_staging_serialize_elapsed = cpu_staging_serialize_start.elapsed();
-
-    let raw_payload_byte_len = upload_byte_counts.raw_payload_byte_len;
-    let work_item_byte_len = upload_byte_counts.work_item_byte_len;
-    let decode_output_byte_len = byte_len_for_output_layout(pixel_count, output_layout)?;
-
-    if !has_complete_macroblocks(work_items.len()) {
-        anyhow::bail!(
-            "work item count is not divisible by descriptors per macroblock: work_items={}, descriptors_per_macroblock={}",
-            work_items.len(),
-            MCRAW_DESCRIPTORS_PER_MACROBLOCK
-        );
-    }
-
-    let macroblock_count = work_items.len() / MCRAW_DESCRIPTORS_PER_MACROBLOCK as usize;
-    let (dispatch_width, dispatch_height) =
-        dispatch_grid(macroblock_count, max_compute_workgroups_per_dimension)?;
-
-    let params_bytes = mcraw_params_to_le_bytes(
-        visible_width,
-        visible_height,
-        u32::try_from(work_items.len()).context("work item count does not fit in u32")?,
-        u32::try_from(macroblock_count).context("macroblock count does not fit in u32")?,
-        dispatch_width,
-    );
-
-    let params_byte_len =
-        u64::try_from(params_bytes.len()).context("params byte length overflow")?;
-
-    let buffer_ensure_start = Instant::now();
-    let bind_group_buffers_changed = buffers.ensure_for_decode(
-        device,
-        raw_payload_byte_len,
-        work_item_byte_len,
-        decode_output_byte_len,
-        params_byte_len,
-    );
-    let buffer_ensure_elapsed = buffer_ensure_start.elapsed();
-
-    let cpu_prepare_elapsed = cpu_prepare_start.elapsed();
-
-    let upload_timings = upload_decode_inputs(queue, buffers, raw_payload, &params_bytes)?;
-
-    let encode_submit_start = Instant::now();
-
-    let bind_group_start = Instant::now();
-    if bind_group_buffers_changed || buffers.bind_group.is_none() {
-        let bind_group_layout = pipeline.get_bind_group_layout(0);
-
-        let raw_payload_buffer = &buffers
-            .raw_payload
-            .as_ref()
-            .context("raw payload GPU buffer was not allocated")?
-            .buffer;
-        let work_items_buffer = &buffers
-            .work_items
-            .as_ref()
-            .context("work item GPU buffer was not allocated")?
-            .buffer;
-        let output_buffer = &buffers
-            .output
-            .as_ref()
-            .context("output GPU buffer was not allocated")?
-            .buffer;
-        let params_buffer = &buffers
-            .params
-            .as_ref()
-            .context("params GPU buffer was not allocated")?
-            .buffer;
-
-        buffers.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("MCRAW GPU-stage decode bind group"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: raw_payload_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: work_items_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: output_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: params_buffer.as_entire_binding(),
-                },
-            ],
-        }));
-    }
-    let bind_group_elapsed = bind_group_start.elapsed();
-
-    let bind_group = buffers
-        .bind_group
-        .as_ref()
-        .context("GPU bind group was not allocated")?;
-    let output_buffer = &buffers
-        .output
-        .as_ref()
-        .context("output GPU buffer was not allocated")?
-        .buffer;
-
-    let command_encoder_create_start = Instant::now();
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("MCRAW GPU decode/stage command encoder"),
-    });
-    let command_encoder_create_elapsed = command_encoder_create_start.elapsed();
-    let output_clear_enabled = output_layout.output_clear_enabled();
-
-    let mut decode_output_clear_encode_elapsed = Duration::ZERO;
-    if output_clear_enabled {
-        let output_clear_encode_start = Instant::now();
-        encoder.clear_buffer(output_buffer, 0, Some(decode_output_byte_len));
-        decode_output_clear_encode_elapsed = output_clear_encode_start.elapsed();
-    }
-
-    let decode_pass_encode_start = Instant::now();
-    {
-        let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("MCRAW GPU-stage decode compute pass"),
-            timestamp_writes: None,
-        });
-        compute_pass.set_pipeline(pipeline);
-        compute_pass.set_bind_group(0, bind_group, &[]);
-        compute_pass.dispatch_workgroups(dispatch_width, dispatch_height, 1);
-    }
-    let decode_pass_encode_elapsed = decode_pass_encode_start.elapsed();
-
-    let mut vignette_stats = None;
-    let mut vignette_encode_elapsed = Duration::ZERO;
-    let (stage, stage_readback) = if let Some(correction) = vignette_correction {
-        let vignette_encode_start = Instant::now();
-        let dispatch = correction
-            .corrector
-            .dispatch_packed_u16(GpuVignettePackedU16DispatchInput {
-                device,
-                queue,
-                encoder: &mut encoder,
-                input_buffer: output_buffer,
-                input_buffer_bytes: decode_output_byte_len,
-                uploaded_gain_map: correction.uploaded_gain_map,
-                params: correction.params,
-            })
-            .context("failed to dispatch GPU vignette correction before downstream GPU stage")?;
-        vignette_encode_elapsed = vignette_encode_start.elapsed();
-        vignette_stats = Some(dispatch.stats);
-        encode_gpu_stage(
-            device,
-            queue,
-            &mut encoder,
-            GpuDecodedPackedU16BufferView {
-                buffer: dispatch.output.buffer(),
-                byte_len: dispatch.stats.output_buffer_bytes,
-                dimensions: correction.params.frame_dimensions,
-                pixel_count: correction.params.pixel_count()?,
-            },
-        )?
-    } else {
-        encode_gpu_stage(
-            device,
-            queue,
-            &mut encoder,
-            GpuDecodedPackedU16BufferView {
-                buffer: output_buffer,
-                byte_len: decode_output_byte_len,
-                dimensions: visible_dimensions,
-                pixel_count,
-            },
-        )?
-    };
-
-    let command_finish_submit_start = Instant::now();
-    let submission_index = queue.submit(Some(encoder.finish()));
-    let command_finish_submit_elapsed = command_finish_submit_start.elapsed();
-    let encode_submit_elapsed = encode_submit_start.elapsed();
-
-    if stage_readback.valid_byte_len > stage_readback.mapped_byte_len {
-        anyhow::bail!(
-            "GPU-stage readback valid byte length {} exceeds mapped byte length {}",
-            stage_readback.valid_byte_len,
-            stage_readback.mapped_byte_len
-        );
-    }
-    let readback_slice = stage_readback
-        .buffer
-        .slice(0..stage_readback.mapped_byte_len);
-
-    let wait_map_start = Instant::now();
-    let (sender, receiver) = mpsc::channel();
-    readback_slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-
-    device.poll(wgpu::Maintain::wait_for(submission_index.clone()));
-
-    let map_result = receiver
-        .recv_timeout(Duration::from_secs(30))
-        .context("timed out waiting for MCRAW GPU-stage readback buffer mapping callback")?;
-
-    map_result
-        .map_err(|error| anyhow!("failed to map MCRAW GPU-stage readback buffer: {error:?}"))?;
-    let wait_map_elapsed = wait_map_start.elapsed();
-
-    let dispatch_readback_elapsed = total_start.elapsed();
-
-    let mapped_consumer_start = Instant::now();
-    let mapped_len = usize::try_from(stage_readback.valid_byte_len)
-        .context("mapped valid byte length does not fit usize")?;
-    let consume_result = {
-        let mapped = readback_slice.get_mapped_range();
-        let value = consume_mapped_readback(&mapped[..mapped_len]);
-        drop(mapped);
-        value
-    };
-    let mapped_consumer_elapsed = mapped_consumer_start.elapsed();
-
-    stage_readback.buffer.unmap();
-
-    let value = consume_result?;
-
-    Ok(GpuMappedGpuStageDispatchWithVignetteResult {
-        value,
-        stage,
-        timings: GpuDispatchTimings {
-            raw_payload_bytes: raw_payload_byte_len,
-            work_item_count: work_items.len() as u64,
-            work_item_bytes: work_item_byte_len,
-            params_bytes: params_byte_len,
-            output_bytes: stage_readback.valid_byte_len,
-            readback_bytes: stage_readback.mapped_byte_len,
-            work_item_buffer_reused: upload_byte_counts.work_item_buffer_reused,
-            work_item_buffer_capacity: upload_byte_counts.work_item_buffer_capacity,
-            work_item_buffer_reallocs: upload_byte_counts.work_item_buffer_reallocs,
-            write_buffer_with_work_items: upload_timings.write_buffer_with_work_items,
-            write_buffer_with_params: upload_timings.write_buffer_with_params,
-            direct_staging_fallback: upload_timings.direct_staging_fallback,
-            queue_write_buffer_calls: upload_timings.queue_write_buffer_calls,
-            queue_write_buffer_with_calls: upload_timings.queue_write_buffer_with_calls,
-            cpu_prepare: cpu_prepare_elapsed,
-            buffer_ensure: buffer_ensure_elapsed,
-            cpu_staging_serialize: cpu_staging_serialize_elapsed,
-            upload: upload_timings.total,
-            raw_payload_upload: upload_timings.raw_payload_upload,
-            work_items_upload: upload_timings.work_items_upload,
-            params_upload: upload_timings.params_upload,
-            encode_submit: encode_submit_elapsed,
-            bind_group: bind_group_elapsed,
-            command_encoder_create: command_encoder_create_elapsed,
-            output_clear_encode: decode_output_clear_encode_elapsed,
-            decode_pass_encode: decode_pass_encode_elapsed,
-            vignette_encode: vignette_encode_elapsed,
-            copy_to_readback_encode: Duration::ZERO,
-            command_finish_submit: command_finish_submit_elapsed,
-            wait_map: wait_map_elapsed,
-            mapped_consumer: mapped_consumer_elapsed,
-            readback_convert: Duration::ZERO,
-            total: dispatch_readback_elapsed,
-        },
-        vignette_stats,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 #[rustfmt::skip]
 fn run_mcraw_gpu_dispatch_packed_u16_no_readback_with_gpu_stage<S, E>(
     device: &wgpu::Device,
@@ -4760,7 +3791,6 @@ fn wait_mcraw_gpu_dispatch_packed_u16_no_readback_with_gpu_stage<S>(
 // returned to the idle slot pool.
 struct PendingMappedDispatch {
     slot_index: usize,
-    input_index: usize,
     frame_index: usize,
     output_byte_len: u64,
     submission_index: wgpu::SubmissionIndex,
@@ -4790,7 +3820,6 @@ fn submit_mcraw_gpu_dispatch_mapped_in_flight(
     pipeline: &wgpu::ComputePipeline,
     buffers: &mut ReusableGpuBuffers,
     slot_index: usize,
-    input_index: usize,
     frame_index: usize,
     raw_payload: &[u8],
     work_items: &[McrawVulkanBlockWorkItem],
@@ -5008,7 +4037,6 @@ fn submit_mcraw_gpu_dispatch_mapped_in_flight(
 
     Ok(PendingMappedDispatch {
         slot_index,
-        input_index,
         frame_index,
         output_byte_len: readback_byte_len,
         submission_index,
@@ -5193,31 +4221,26 @@ struct WorkItemSerializationStats {
 fn build_legacy_raw16_gpu_work_plan(
     raw_payload: &[u8],
     visible_dimensions: FrameDimensions,
-    row_stride: u32,
+    layout: Type6Layout,
 ) -> Result<LegacyRaw16GpuWorkPlan> {
     let mut work_plan = LegacyRaw16GpuWorkPlan::default();
-    build_legacy_raw16_gpu_work_plan_into(
-        raw_payload,
-        visible_dimensions,
-        row_stride,
-        &mut work_plan,
-    )?;
+    build_legacy_raw16_gpu_work_plan_into(raw_payload, visible_dimensions, layout, &mut work_plan)?;
     Ok(work_plan)
 }
 
 fn build_legacy_raw16_gpu_work_plan_into(
     raw_payload: &[u8],
     visible_dimensions: FrameDimensions,
-    row_stride: u32,
+    layout: Type6Layout,
     work_plan: &mut LegacyRaw16GpuWorkPlan,
 ) -> Result<LegacyRaw16WorkPlanBuildStats> {
     let visible_row_bytes = u64::from(visible_dimensions.width)
         .checked_mul(2)
         .context("legacy raw16 visible row byte length overflow")?;
     anyhow::ensure!(
-        u64::from(row_stride) >= visible_row_bytes,
+        u64::from(layout.row_stride) >= visible_row_bytes,
         "raw16 rowStride is too short: rowStride={}, minimum={}",
-        row_stride,
+        layout.row_stride,
         visible_row_bytes
     );
 
@@ -5233,6 +4256,10 @@ fn build_legacy_raw16_gpu_work_plan_into(
     let work_item_count = chunk_count
         .checked_mul(2)
         .context("legacy raw16 work item count overflow")?;
+    anyhow::ensure!(
+        work_item_count <= raw_payload.len() / LEGACY_RAW16_HEADER_LENGTH,
+        "legacy raw16 payload is too short for the declared number of blocks"
+    );
     let capacity_before = work_plan.blocks.capacity();
     work_plan.blocks.clear();
     if capacity_before < work_item_count {
@@ -5265,6 +4292,11 @@ fn build_legacy_raw16_gpu_work_plan_into(
         }
     }
 
+    anyhow::ensure!(
+        layout.is_binned || offset == raw_payload.len(),
+        "unbinned type 6 consumed {offset} of {} payload bytes",
+        raw_payload.len()
+    );
     work_plan.chunk_count = chunk_count;
     Ok(LegacyRaw16WorkPlanBuildStats {
         reused_scratch: capacity_before >= work_item_count,

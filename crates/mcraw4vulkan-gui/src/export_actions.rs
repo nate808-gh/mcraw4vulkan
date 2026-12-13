@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use mcraw4vulkan::movie_export::{
     ExportHandle, ExportInputs, ExportOptions, ExportOutputKind, ExportRequest, ExportResult,
-    ExportSnapshot, ProducerLocation,
+    ExportSnapshot, PipeOutputRoot, ProducerLocation,
 };
 
 use crate::file_chooser::{
@@ -38,8 +38,16 @@ impl GuiMovieExport {
     pub fn can_start(&self) -> bool {
         !self.needs_poll() && self.chooser_request.is_none() && self.retry.is_none()
     }
-    pub fn new_request(&self, paths: Vec<PathBuf>, options: ExportOptions) -> ExportRequest {
+    pub fn new_request(
+        &self,
+        output_root: PipeOutputRoot,
+        paths: Vec<PathBuf>,
+        options: ExportOptions,
+        custom_vignette: Option<mcraw4vulkan::CustomVignetteProfile>,
+    ) -> ExportRequest {
         ExportRequest {
+            custom_vignette,
+            output_root,
             output_kind: ExportOutputKind::ProRes4444,
             inputs: ExportInputs::Files(paths),
             options,
@@ -47,20 +55,23 @@ impl GuiMovieExport {
             ffmpeg: self.ffmpeg.clone(),
         }
     }
-    pub fn new_project_request(
-        &self,
-        paths: Vec<PathBuf>,
-        lens_profile: PathBuf,
+    pub fn project_request(
+        request: ExportRequest,
+        lens_profile: Option<PathBuf>,
         rolling_shutter_ms: f64,
-        settings: mcraw4vulkan::cli::SettingsSourceChoice,
+        lens_intent: mcraw4vulkan::movie_export::gyroflow_project::LensIntent,
     ) -> mcraw4vulkan::movie_export::gyroflow_project::ProjectRequest {
         mcraw4vulkan::movie_export::gyroflow_project::ProjectRequest {
-            inputs: ExportInputs::Files(paths),
+            lens_intent,
+            vignette: request.options.vignette,
+            custom_vignette: request.custom_vignette,
+            output_root: request.output_root,
+            inputs: request.inputs,
             lens_profile,
             rolling_shutter_ms,
-            producer: ProducerLocation::GuiCompanion,
-            settings,
-            ffmpeg: self.ffmpeg.clone(),
+            producer: request.producer,
+            settings: request.options.settings,
+            ffmpeg: request.ffmpeg,
         }
     }
     pub fn is_project(&self) -> bool {
@@ -226,14 +237,12 @@ impl GuiMovieExport {
 
 /// Session-only controls; the shared worker remains the profile validator.
 pub struct GyroflowControls {
-    pub lens_profile: Option<PathBuf>,
     pub rolling_shutter: bool,
     pub readout: String,
 }
 impl Default for GyroflowControls {
     fn default() -> Self {
         Self {
-            lens_profile: None,
             rolling_shutter: false,
             readout: "0".into(),
         }

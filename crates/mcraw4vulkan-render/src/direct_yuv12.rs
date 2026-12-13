@@ -52,7 +52,6 @@ impl Yuv444p12lePackPolicy {
     pub const ADOPTED: Self = Self { _adopted_only: () };
     pub const DOMAIN: Yuv444p12leNumericDomain =
         Yuv444p12leNumericDomain::AppleLogBt2020NclTvRangeV1;
-    pub const PLANE_COUNT: u8 = 3;
     pub const PLANE_ORDER: [&str; 3] = ["Y", "Cb", "Cr"];
     pub const BYTES_PER_SAMPLE: u8 = 2;
     pub const STORAGE_BYTES_PER_PIXEL: u8 = 6;

@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::fmt;
 
-use mcraw4vulkan_core::{BlockEncoding, DecodedBayerU16Frame, FrameDimensions, FramePayloadLayout};
+use mcraw4vulkan_core::{
+    BlockEncoding, DecodedBayerU16Frame, FrameDimensions, FramePayloadLayout, Type6Layout,
+};
 use mcraw4vulkan_rawcodec::{
     ENCODING_BLOCK, METADATA_OFFSET, MetadataHeader, block_encoding_from_raw, decode_block,
     decode_metadata, read_metadata_header,
@@ -56,6 +58,8 @@ pub enum RawDecodeError {
     FrameBlockPayloadOffsetOverflow,
     Raw16RowStrideTooShort { row_stride: u32, minimum: u64 },
     Raw16PayloadTooShort { required: u64, actual: u64 },
+    UnbinnedType6TrailingData { consumed: usize, actual: usize },
+    EmptyRaw16Frame,
     Raw16PayloadLengthOverflow,
     DecodedFrameValidationFailed(String),
 }
@@ -88,6 +92,11 @@ impl fmt::Display for RawDecodeError {
             Self::Raw16PayloadTooShort { required, actual } => write!(
                 formatter,
                 "legacy raw16 payload is too short: required at least {required} bytes, got {actual}"
+            ),
+            Self::EmptyRaw16Frame => formatter.write_str("raw16 frame dimensions must be nonzero"),
+            Self::UnbinnedType6TrailingData { consumed, actual } => write!(
+                formatter,
+                "unbinned type 6 consumed {consumed} of {actual} payload bytes"
             ),
             Self::Raw16PayloadLengthOverflow => {
                 formatter.write_str("raw16 payload byte length overflow")
@@ -136,9 +145,8 @@ pub fn validate_frame_payload(
                 visible_dimensions,
             })
         }
-        FramePayloadLayout::BinnedRaw16Type6 { row_stride } => {
-            validate_binned_raw16_payload(raw_payload, visible_dimensions, row_stride)
-                .map_err(Into::into)
+        FramePayloadLayout::Raw16Type6(layout) => {
+            validate_type6_payload(raw_payload, visible_dimensions, layout).map_err(Into::into)
         }
     }
 }
@@ -181,75 +189,11 @@ pub fn decode_frame_payload_into(
             )
             .map_err(Into::into)
         }
-        FramePayloadLayout::BinnedRaw16Type6 { row_stride } => {
-            decode_binned_raw16_payload_into(raw_payload, visible_dimensions, row_stride, output)
+        FramePayloadLayout::Raw16Type6(layout) => {
+            decode_type6_payload_into(raw_payload, visible_dimensions, layout, output)
                 .map_err(Into::into)
         }
     }
-}
-
-// Validate one raw frame payload, prepare CPU decode metadata, and decode
-// directly into little-endian u16 pixel bytes.
-//
-// The output bytes are tightly packed Bayer samples: two bytes per visible
-// pixel, little-endian, with no row padding. This shares the same raw traversal
-// as the legacy u16 path but writes samples directly as bytes.
-pub fn decode_raw_payload_into_le_bytes(
-    raw_payload: &[u8],
-    visible_dimensions: FrameDimensions,
-    output_bytes_le: &mut Vec<u8>,
-) -> Result<RawDecodeInfo, CpuDecodeError> {
-    decode_frame_payload_into_le_bytes(
-        raw_payload,
-        visible_dimensions,
-        FramePayloadLayout::CompressedRawcodecType7,
-        output_bytes_le,
-    )
-}
-
-pub fn decode_frame_payload_into_le_bytes(
-    raw_payload: &[u8],
-    visible_dimensions: FrameDimensions,
-    payload_layout: FramePayloadLayout,
-    output_bytes_le: &mut Vec<u8>,
-) -> Result<RawDecodeInfo, CpuDecodeError> {
-    match payload_layout {
-        FramePayloadLayout::CompressedRawcodecType7 => {
-            let prepared = prepare_raw_payload_decode(raw_payload, visible_dimensions)?;
-
-            decode_prepared_raw_payload_into_le_bytes(
-                raw_payload,
-                visible_dimensions,
-                prepared.as_metadata(),
-                output_bytes_le,
-            )
-            .map_err(Into::into)
-        }
-        FramePayloadLayout::BinnedRaw16Type6 { row_stride } => {
-            decode_binned_raw16_payload_into_le_bytes(
-                raw_payload,
-                visible_dimensions,
-                row_stride,
-                output_bytes_le,
-            )
-            .map_err(Into::into)
-        }
-    }
-}
-
-// Decode one raw frame payload into the shared owned Bayer U16 frame contract.
-//
-// This allocates the final little-endian byte buffer once, fills it through the
-// direct byte-output path, and then moves it into DecodedBayerU16Frame.
-pub fn decode_raw_payload_to_decoded_bayer_u16_frame(
-    raw_payload: &[u8],
-    visible_dimensions: FrameDimensions,
-) -> Result<(DecodedBayerU16Frame<'static>, RawDecodeInfo), CpuDecodeError> {
-    decode_frame_payload_to_decoded_bayer_u16_frame(
-        raw_payload,
-        visible_dimensions,
-        FramePayloadLayout::CompressedRawcodecType7,
-    )
 }
 
 pub fn decode_frame_payload_to_decoded_bayer_u16_frame(
@@ -268,12 +212,12 @@ pub fn decode_frame_payload_to_decoded_bayer_u16_frame(
             )
             .map_err(Into::into)
         }
-        FramePayloadLayout::BinnedRaw16Type6 { row_stride } => {
+        FramePayloadLayout::Raw16Type6(layout) => {
             let mut pixel_bytes_le = Vec::new();
-            let info = decode_binned_raw16_payload_into_le_bytes(
+            let info = decode_type6_payload_into_le_bytes(
                 raw_payload,
                 visible_dimensions,
-                row_stride,
+                layout,
                 &mut pixel_bytes_le,
             )?;
             let frame =
@@ -338,17 +282,20 @@ fn prepare_raw_payload_decode(
     })
 }
 
-pub fn validate_binned_raw16_payload(
+pub fn validate_type6_payload(
     raw_payload: &[u8],
     visible_dimensions: FrameDimensions,
-    row_stride: u32,
+    layout: Type6Layout,
 ) -> Result<RawDecodeInfo, RawDecodeError> {
+    if visible_dimensions.width == 0 || visible_dimensions.height == 0 {
+        return Err(RawDecodeError::EmptyRaw16Frame);
+    }
     let visible_row_bytes = visible_raw16_row_byte_len(visible_dimensions)?;
     let minimum_row_stride =
         u64::try_from(visible_row_bytes).map_err(|_| RawDecodeError::Raw16PayloadLengthOverflow)?;
-    if u64::from(row_stride) < minimum_row_stride {
+    if u64::from(layout.row_stride) < minimum_row_stride {
         return Err(RawDecodeError::Raw16RowStrideTooShort {
-            row_stride,
+            row_stride: layout.row_stride,
             minimum: minimum_row_stride,
         });
     }
@@ -367,6 +314,13 @@ pub fn validate_binned_raw16_payload(
         }
     }
 
+    if !layout.is_binned && offset != raw_payload.len() {
+        return Err(RawDecodeError::UnbinnedType6TrailingData {
+            consumed: offset,
+            actual: raw_payload.len(),
+        });
+    }
+
     Ok(RawDecodeInfo {
         encoded_dimensions: FrameDimensions {
             width: u32::try_from(padded_width)
@@ -377,13 +331,22 @@ pub fn validate_binned_raw16_payload(
     })
 }
 
-pub fn decode_binned_raw16_payload_into(
+pub fn decode_type6_payload_into(
     raw_payload: &[u8],
     visible_dimensions: FrameDimensions,
-    row_stride: u32,
+    layout: Type6Layout,
     output: &mut [u16],
 ) -> Result<RawDecodeInfo, RawDecodeError> {
-    let info = validate_binned_raw16_payload(raw_payload, visible_dimensions, row_stride)?;
+    let info = validate_type6_payload(raw_payload, visible_dimensions, layout)?;
+    decode_validated_type6_payload_into(raw_payload, info, output)
+}
+
+fn decode_validated_type6_payload_into(
+    raw_payload: &[u8],
+    info: RawDecodeInfo,
+    output: &mut [u16],
+) -> Result<RawDecodeInfo, RawDecodeError> {
+    let visible_dimensions = info.visible_dimensions;
     let pixel_count = visible_pixel_count(visible_dimensions)?;
     if output.len() != pixel_count {
         return Err(RawDecodeError::OutputBufferLengthMismatch {
@@ -396,7 +359,8 @@ pub fn decode_binned_raw16_payload_into(
         .map_err(|_| RawDecodeError::FrameDimensionsOverflow)?;
     let height = usize::try_from(visible_dimensions.height)
         .map_err(|_| RawDecodeError::FrameDimensionsOverflow)?;
-    let padded_width = legacy_raw16_padded_width(visible_dimensions.width)?;
+    let padded_width = usize::try_from(info.encoded_dimensions.width)
+        .map_err(|_| RawDecodeError::FrameDimensionsOverflow)?;
     let mut offset = 0usize;
 
     for row in 0..height {
@@ -437,16 +401,16 @@ pub fn decode_binned_raw16_payload_into(
     Ok(info)
 }
 
-pub fn decode_binned_raw16_payload_into_le_bytes(
+pub fn decode_type6_payload_into_le_bytes(
     raw_payload: &[u8],
     visible_dimensions: FrameDimensions,
-    row_stride: u32,
+    layout: Type6Layout,
     output_bytes_le: &mut Vec<u8>,
 ) -> Result<RawDecodeInfo, RawDecodeError> {
+    let info = validate_type6_payload(raw_payload, visible_dimensions, layout)?;
     let pixel_count = visible_pixel_count(visible_dimensions)?;
     let mut pixels = vec![0u16; pixel_count];
-    let info =
-        decode_binned_raw16_payload_into(raw_payload, visible_dimensions, row_stride, &mut pixels)?;
+    decode_validated_type6_payload_into(raw_payload, info, &mut pixels)?;
 
     output_bytes_le.clear();
     output_bytes_le.reserve(pixel_byte_count(pixel_count)?);

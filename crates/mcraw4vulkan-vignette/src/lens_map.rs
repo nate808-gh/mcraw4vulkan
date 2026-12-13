@@ -57,32 +57,17 @@ impl<'a> PreparedLensShadingMap<'a> {
     pub fn plane_count(&self) -> usize {
         self.plane_count
     }
-
-    pub(crate) fn plane(&self, plane_index: usize) -> Result<&[f32], VignetteCorrectionError> {
-        self.typed_map.plane(plane_index).ok_or(
-            VignetteCorrectionError::LensShadingPlaneOutOfRange {
-                plane_index,
-                plane_count: self.plane_count,
-            },
-        )
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct PreparedFixedLensShadingMap<'a> {
     base: PreparedLensShadingMap<'a>,
-    gains_q: Vec<Vec<i64>>,
+    gains_q: std::borrow::Cow<'a, [Vec<i64>]>,
     policy: FixedPointVignettePolicy,
     correction_policy: VignetteCorrectionPolicy,
 }
 
 impl<'a> PreparedFixedLensShadingMap<'a> {
-    pub fn from_prepared_map(
-        base: PreparedLensShadingMap<'a>,
-    ) -> Result<Self, VignetteCorrectionError> {
-        Self::from_prepared_map_with_policy(base, VignetteCorrectionPolicy::default())
-    }
-
     pub fn from_prepared_map_with_policy(
         base: PreparedLensShadingMap<'a>,
         correction_policy: VignetteCorrectionPolicy,
@@ -106,7 +91,7 @@ impl<'a> PreparedFixedLensShadingMap<'a> {
 
         Ok(Self {
             base,
-            gains_q,
+            gains_q: gains_q.into(),
             policy,
             correction_policy,
         })
@@ -126,6 +111,25 @@ impl<'a> PreparedFixedLensShadingMap<'a> {
             PreparedLensShadingMap::from_typed_map(lens_shading_map)?,
             correction_policy,
         )
+    }
+
+    pub(crate) fn into_quantized_planes(self) -> Vec<Vec<i64>> {
+        self.gains_q.into_owned()
+    }
+
+    /// Both parts were validated together when the custom profile was admitted.
+    pub(crate) fn borrow_quantized(map: &'a LensShadingMap, planes: &'a [Vec<i64>]) -> Self {
+        Self {
+            base: PreparedLensShadingMap {
+                typed_map: map,
+                width: map.width() as usize,
+                height: map.height() as usize,
+                plane_count: map.plane_count(),
+            },
+            gains_q: planes.into(),
+            policy: FixedPointVignettePolicy::default(),
+            correction_policy: VignetteCorrectionPolicy::default(),
+        }
     }
 
     pub fn base(&self) -> &PreparedLensShadingMap<'a> {

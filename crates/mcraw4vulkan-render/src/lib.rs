@@ -17,16 +17,12 @@ pub use direct_yuv12::{
 };
 pub use error::DisplayRenderError;
 pub use gpu::{
-    BayerColor, DisplayRgbTonePolicy, GpuDisplayP999Histogram, GpuP999HistogramConfig,
-    GpuP999HistogramInput, GpuP999HistogramParams, GpuP999HistogramResult,
-    GpuPreviewRenderEncodeOutput, GpuPreviewTextureRenderer, GpuRenderCalibrationIlluminant,
-    GpuRenderColorMatrixSource, GpuRenderColorMetadata, GpuRenderColorMode, GpuRenderColorParams,
-    GpuRgbSinkGuard, GpuRgbSinkGuardMode, GpuRgbSinkHighlightDesat, PreviewRenderConfig,
-    PreviewRenderOutputInfo, PreviewRgbSinkPolicy, PreviewScaleMode, PreviewTextureFormat,
-    PreviewTransferMode, RenderHighlightPolicy, RenderInputCorrection, RenderSampleDomain,
-    apply_rb_sum_guard_rgb, bayer_pattern_shader_value, bradford_d50_to_d65_matrix, cfa_color_at,
-    hue_preserving_highlight_rolloff, motioncam_pixel_v1_display_sample_limit, p999_scale_for_luma,
-    srgb_oetf, white_balance_from_as_shot_neutral, xyz_d65_to_linear_srgb_matrix,
+    BayerColor, GpuPreviewRenderEncodeOutput, GpuPreviewTextureRenderer,
+    GpuRenderCalibrationIlluminant, GpuRenderColorMatrixSource, GpuRenderColorMetadata,
+    GpuRenderColorMode, GpuRenderColorParams, PreviewRenderConfig, PreviewRenderOutputInfo,
+    PreviewScaleMode, PreviewTextureFormat, PreviewTransferMode, RenderSampleDomain,
+    bayer_pattern_shader_value, bradford_d50_to_d65_matrix, cfa_color_at, srgb_oetf,
+    white_balance_from_as_shot_neutral, xyz_d65_to_linear_srgb_matrix,
 };
 pub use shader::{DIRECT_YUV12_TERMINAL_WGSL, SIGNED_BAYER_DEMOSAIC_WGSL};
 pub use stats::PreviewRenderStats;

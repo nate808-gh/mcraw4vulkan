@@ -19,18 +19,13 @@ Use these project-owned values in a native recipe:
 | Format requiring a maintainer email | maintainer | `nate808-gh <166332048+nate808-gh@users.noreply.github.com>` |
 | Project copyright | copyright | `Copyright (C) 2026 nate808-gh` |
 
-The package version must come from Cargo metadata. Do not encode a separate
-version in shared packaging files.
+The package version must come from Cargo metadata. Changes to third-party
+dependencies require an updated license audit and artifact inventory.
 
 ## Build and payload
 
 Build the locked workspace with compiler path remapping so release images do
 not retain builder source, Cargo-home, Rustup-home, or user-home prefixes:
-
-The RNA export derives current local workspace versions in `Cargo.lock` while
-preserving its audited third-party dependency closure. A project source or
-version change does not require a new legal seal; a third-party dependency
-change still requires a new closure audit and legal-view update.
 
 ```sh
 if [ -n "${CARGO_ENCODED_RUSTFLAGS+x}" ]; then
@@ -81,8 +76,8 @@ Use exactly one of these generated views:
 Require the exact manifest header and a `PASS` verification status on every
 row. Copy each unique, nonempty `public_legal_file_path`, verify its SHA-256
 against `legal_file_sha256`, and install the selected view itself as
-`THIRD_PARTY_NOTICES.tsv`. Do not copy the whole private or public `licenses/`
-directory. The project-owned source grant is GNU GPL version 3 or later;
+`THIRD_PARTY_NOTICES.tsv`. Distribute only the third-party notices listed for
+that artifact. The project-owned source grant is GNU GPL version 3 or later;
 selected third-party files retain their upstream terms and text.
 
 ## Native dependencies

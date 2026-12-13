@@ -133,10 +133,6 @@ impl LazyRepaintState {
         }
     }
 
-    pub fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
     // UI dirtiness may request a repaint before the next video deadline, but that
     // repaint must reuse the current video frame rather than advance playback.
     pub fn frame_decision(&self, now: Instant) -> LazyFrameDecision {

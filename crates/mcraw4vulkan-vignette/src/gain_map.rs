@@ -1,14 +1,9 @@
-use mcraw4vulkan_core::{BayerPattern, FrameDimensions};
-
-use crate::math::{
-    android_rggb_source_plane_index, cfa_position_plane_index, interpolated_fixed_gain,
-};
 use crate::{
     FixedPointVignetteInputFacts, MOTIONCAM_PIXEL_GAIN_LINEAR_STRENGTH,
-    PreparedFixedLensShadingMap, VIGNETTE_GAIN_FRACTIONAL_BITS, VIGNETTE_GAIN_SCALE,
-    VignetteCoordinateMapping, VignetteCorrectionError, VignetteCorrectionMode,
-    VignetteCorrectionPolicy,
+    VIGNETTE_GAIN_FRACTIONAL_BITS, VIGNETTE_GAIN_SCALE, VignetteCoordinateMapping,
+    VignetteCorrectionError, VignetteCorrectionMode, VignetteCorrectionPolicy,
 };
+use mcraw4vulkan_core::BayerPattern;
 
 // The full fingerprint covers every value that affects final per-pixel gains.
 // Split spatial/conversion fingerprints allow the GPU to retain map bytes when
@@ -62,6 +57,11 @@ impl VignetteGainMapFingerprint {
         hash.write_u32(facts.normalization_dimensions.height);
         hash.write_u32(facts.source_origin[0]);
         hash.write_u32(facts.source_origin[1]);
+        if facts.source_spacing != [1, 1] {
+            hash.write_bytes(b"SensorSpacing");
+            hash.write_u32(facts.source_spacing[0]);
+            hash.write_u32(facts.source_spacing[1]);
+        }
         if facts.layout_identity != [0; 4] {
             for word in facts.layout_identity {
                 hash.write_u32(word);
@@ -187,230 +187,6 @@ impl GainConversionFingerprint {
     }
 }
 
-// Cache keys are derived from output-affecting values rather than metadata
-// object identity; a match reuses the cache's owned prepared map.
-#[derive(Debug, Default)]
-pub struct PreparedFullResolutionGainMapCache {
-    entry: Option<PreparedFullResolutionGainMapCacheEntry>,
-    stats: PreparedFullResolutionGainMapCacheStats,
-}
-
-#[derive(Debug)]
-struct PreparedFullResolutionGainMapCacheEntry {
-    fingerprint: VignetteGainMapFingerprint,
-    map: PreparedFullResolutionFixedGainMap,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PreparedFullResolutionGainMapCacheStats {
-    pub hits: u64,
-    pub misses: u64,
-}
-
-impl PreparedFullResolutionGainMapCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn get_or_prepare(
-        &mut self,
-        facts: &FixedPointVignetteInputFacts<'_>,
-    ) -> Result<&PreparedFullResolutionFixedGainMap, VignetteCorrectionError> {
-        let fingerprint = VignetteGainMapFingerprint::from_fixed_facts(facts)?;
-        if self
-            .entry
-            .as_ref()
-            .is_some_and(|entry| entry.fingerprint == fingerprint)
-        {
-            self.stats.hits = self.stats.hits.saturating_add(1);
-            return Ok(&self.entry.as_ref().expect("entry matched").map);
-        }
-
-        let map = PreparedFullResolutionFixedGainMap::from_fixed_facts(facts)?;
-        self.entry = Some(PreparedFullResolutionGainMapCacheEntry { fingerprint, map });
-        self.stats.misses = self.stats.misses.saturating_add(1);
-
-        Ok(&self.entry.as_ref().expect("entry was just populated").map)
-    }
-
-    pub fn clear(&mut self) {
-        self.entry = None;
-    }
-
-    pub fn stats(&self) -> PreparedFullResolutionGainMapCacheStats {
-        self.stats
-    }
-
-    pub fn cached_fingerprint(&self) -> Option<VignetteGainMapFingerprint> {
-        self.entry.as_ref().map(|entry| entry.fingerprint)
-    }
-}
-
-// One raster-order Q16.16 gain is owned for every visible pixel, giving cache
-// and upload paths deterministic bytes independent of the source map's storage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedFullResolutionFixedGainMap {
-    frame_dimensions: FrameDimensions,
-    source_map_width: usize,
-    source_map_height: usize,
-    source_plane_count: usize,
-    fractional_bits: u32,
-    gains_q16: Vec<u32>,
-}
-
-impl PreparedFullResolutionFixedGainMap {
-    pub fn from_prepared_fixed_map(
-        prepared_map: &PreparedFixedLensShadingMap<'_>,
-        facts: &FixedPointVignetteInputFacts<'_>,
-    ) -> Result<Self, VignetteCorrectionError> {
-        facts.validate_coordinates()?;
-        validate_frame_dimensions(facts.frame_dimensions)?;
-
-        let pixel_count = facts.frame_dimensions.pixel_count().ok_or(
-            VignetteCorrectionError::FrameDimensionsOverflow {
-                dimensions: facts.frame_dimensions,
-            },
-        )?;
-        let width = usize::try_from(facts.frame_dimensions.width).map_err(|_| {
-            VignetteCorrectionError::FrameDimensionsOverflow {
-                dimensions: facts.frame_dimensions,
-            }
-        })?;
-        let mut gains_q16 = Vec::with_capacity(pixel_count);
-
-        for sample_index in 0..pixel_count {
-            let x = sample_index % width;
-            let y = sample_index / width;
-            let gain_q = match facts.correction_policy {
-                VignetteCorrectionPolicy::MotionCamCompatiblePixelDomainV1 => {
-                    motioncam_compatible_pixel_domain_gain_q16(prepared_map, facts, x, y)?
-                }
-                VignetteCorrectionPolicy::LumaPlane0 => {
-                    let plane_index = cfa_position_plane_index(facts.bayer_pattern, x, y);
-                    interpolated_fixed_gain(
-                        prepared_map,
-                        plane_index,
-                        x + facts.source_origin[0] as usize,
-                        y + facts.source_origin[1] as usize,
-                        facts.normalization_dimensions,
-                        facts.coordinate_mapping,
-                    )?
-                }
-            };
-
-            gains_q16.push(u32::try_from(gain_q).map_err(|_| {
-                VignetteCorrectionError::FullResolutionGainMapGainOverflow {
-                    x,
-                    y,
-                    value: gain_q,
-                }
-            })?);
-        }
-
-        Ok(Self {
-            frame_dimensions: facts.frame_dimensions,
-            source_map_width: prepared_map.width(),
-            source_map_height: prepared_map.height(),
-            source_plane_count: prepared_map.plane_count(),
-            fractional_bits: VIGNETTE_GAIN_FRACTIONAL_BITS,
-            gains_q16,
-        })
-    }
-
-    pub fn from_fixed_facts(
-        facts: &FixedPointVignetteInputFacts<'_>,
-    ) -> Result<Self, VignetteCorrectionError> {
-        let prepared_map = facts
-            .lens_shading_map
-            .as_ref()
-            .ok_or(VignetteCorrectionError::MissingLensShadingMap)?;
-
-        Self::from_prepared_fixed_map(prepared_map, facts)
-    }
-
-    pub fn frame_dimensions(&self) -> FrameDimensions {
-        self.frame_dimensions
-    }
-
-    pub fn width(&self) -> u32 {
-        self.frame_dimensions.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.frame_dimensions.height
-    }
-
-    pub fn pixel_count(&self) -> usize {
-        self.gains_q16.len()
-    }
-
-    pub fn len(&self) -> usize {
-        self.gains_q16.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.gains_q16.is_empty()
-    }
-
-    pub fn gains_q16(&self) -> &[u32] {
-        &self.gains_q16
-    }
-
-    pub fn gain_at(&self, x: u32, y: u32) -> Option<u32> {
-        if x >= self.frame_dimensions.width || y >= self.frame_dimensions.height {
-            return None;
-        }
-
-        let width = usize::try_from(self.frame_dimensions.width).ok()?;
-        let x = usize::try_from(x).ok()?;
-        let y = usize::try_from(y).ok()?;
-        let index = y.checked_mul(width)?.checked_add(x)?;
-
-        self.gains_q16.get(index).copied()
-    }
-
-    pub fn memory_bytes(&self) -> usize {
-        self.gains_q16
-            .len()
-            .saturating_mul(std::mem::size_of::<u32>())
-    }
-
-    pub fn fixed_gain_fractional_bits(&self) -> u32 {
-        self.fractional_bits
-    }
-
-    pub fn source_map_width(&self) -> usize {
-        self.source_map_width
-    }
-
-    pub fn source_map_height(&self) -> usize {
-        self.source_map_height
-    }
-
-    pub fn source_plane_count(&self) -> usize {
-        self.source_plane_count
-    }
-}
-
-fn motioncam_compatible_pixel_domain_gain_q16(
-    prepared_map: &PreparedFixedLensShadingMap<'_>,
-    facts: &FixedPointVignetteInputFacts<'_>,
-    x: usize,
-    y: usize,
-) -> Result<i64, VignetteCorrectionError> {
-    let plane_index = android_rggb_source_plane_index(facts.bayer_pattern, x, y);
-    let gain_q = interpolated_fixed_gain(
-        prepared_map,
-        plane_index,
-        x + facts.source_origin[0] as usize,
-        y + facts.source_origin[1] as usize,
-        facts.normalization_dimensions,
-        facts.coordinate_mapping,
-    )?;
-
-    motioncam_compatible_gain_q16_from_raw_gain_q(gain_q, facts, x, y)
-}
-
 pub(crate) fn motioncam_compatible_gain_q16_from_raw_gain_q(
     gain_q: i64,
     facts: &FixedPointVignetteInputFacts<'_>,
@@ -431,14 +207,6 @@ pub(crate) fn motioncam_compatible_gain_q16_from_raw_gain_q(
     }
 
     Ok(gain_q16 as i64)
-}
-
-fn validate_frame_dimensions(dimensions: FrameDimensions) -> Result<(), VignetteCorrectionError> {
-    if dimensions.width == 0 || dimensions.height == 0 {
-        return Err(VignetteCorrectionError::InvalidFrameDimensions { dimensions });
-    }
-
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]

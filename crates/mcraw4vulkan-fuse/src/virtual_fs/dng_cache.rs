@@ -267,6 +267,7 @@ impl DngFrameByteCache {
             DngGenerationConfig {
                 backend,
                 vignette_mode: Default::default(),
+                custom_vignette_profile: None,
                 execution_policy: DngGenerationExecutionPolicy::Inflight2Default,
             },
             max_frames,
@@ -287,7 +288,8 @@ impl DngFrameByteCache {
         max_frames: usize,
         hot_prefetch_target: usize,
     ) -> Result<Self> {
-        let byte_len_calculator = DngFrameByteLenCalculator::open_with_config(path, config)?;
+        let byte_len_calculator =
+            DngFrameByteLenCalculator::open_with_config(path, config.clone())?;
         let frame_count = byte_len_calculator.frame_count();
         let policy = if max_frames == DEFAULT_DNG_HOT_FRAME_CAPACITY
             && hot_prefetch_target == DEFAULT_DNG_HOT_PREFETCH_TARGET
@@ -297,6 +299,7 @@ impl DngFrameByteCache {
             DngCachePolicy::from_hot_window(max_frames, hot_prefetch_target)
         };
 
+        let execution_policy = config.execution_policy;
         let inner = Arc::new(DngFrameByteCacheInner {
             source_path: path.to_path_buf(),
             generation_config: config,
@@ -305,7 +308,7 @@ impl DngFrameByteCache {
             state: Mutex::new(CacheState::default()),
             policy,
             frame_count,
-            execution_policy: config.execution_policy,
+            execution_policy,
             shutdown_requested: AtomicBool::new(false),
         });
 
@@ -321,10 +324,6 @@ impl DngFrameByteCache {
 
     pub fn frame_count(&self) -> Result<usize> {
         Ok(self.inner.frame_count)
-    }
-
-    pub fn get_or_generate(&self, frame_index: usize) -> Result<Arc<CachedDngFrame>> {
-        self.get_or_generate_for_read(frame_index, true)
     }
 
     pub fn observe_logical_demand(&self, frame_index: usize) -> Result<()> {
@@ -609,7 +608,7 @@ impl DngFrameByteCacheInner {
                 })?;
                 let generator = DngFrameGenerator::open_with_prepared_geometry(
                     &self.source_path,
-                    self.generation_config,
+                    self.generation_config.clone(),
                     calculator.geometry_handoff()?,
                 )?;
                 anyhow::ensure!(

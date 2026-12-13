@@ -7,6 +7,7 @@ use crate::error::McrawContainerError as DecodeError;
 // Output layers map these values into their own format-specific representations.
 #[derive(Debug, Clone)]
 pub struct ContainerMetadata {
+    pub sensor_reference: Option<crate::SensorReference>,
     pub black_level: Option<BlackLevel>,
     pub white_level: Option<WhiteLevel>,
     pub sensor_arrangement: SensorArrangement,
@@ -184,6 +185,7 @@ impl ContainerMetadata {
         })?;
 
         Ok(Self {
+            sensor_reference: crate::SensorReference::read(&value),
             black_level: parse_level_values(&value, "blackLevel")?
                 .map(|values| BlackLevel { values }),
             white_level: parse_level_values(&value, "whiteLevel")?

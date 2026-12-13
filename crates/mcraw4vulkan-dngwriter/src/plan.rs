@@ -61,25 +61,4 @@ impl DngWritePlan {
             pixel_byte_count,
         })
     }
-
-    // Build a write plan from a neutral DNG frame description and decoded pixels.
-    //
-    // The first DNG writer target is uncompressed 16-bit single-sample Bayer
-    // data, so this validates that the pixel buffer matches the visible frame
-    // dimensions exactly.
-    pub fn from_description_and_pixels(
-        description: &DngFrameDescription,
-        pixels: &[u16],
-    ) -> Result<Self, DngWriterError> {
-        let plan = Self::from_description(description)?;
-
-        if pixels.len() != plan.pixel_count {
-            return Err(DngWriterError::PixelCountMismatch {
-                expected: plan.pixel_count,
-                actual: pixels.len(),
-            });
-        }
-
-        Ok(plan)
-    }
 }

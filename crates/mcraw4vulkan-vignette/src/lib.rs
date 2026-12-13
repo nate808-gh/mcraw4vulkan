@@ -1,4 +1,4 @@
-mod cpu;
+mod custom_profile;
 mod error;
 mod gain_map;
 mod gpu;
@@ -8,40 +8,26 @@ mod metadata;
 mod pipe_f32_bayer;
 mod policy;
 mod shader;
-mod stats;
 
-pub use cpu::{
-    CpuFixedPointVignetteCorrector, CpuPostprocessedFrame, CpuVignetteCorrectionResult,
-    CpuVignettePostprocessResult, OptionalCpuVignetteCorrection,
-    apply_cpu_fixed_point_vignette_correction, apply_cpu_vignette_correction,
-    apply_cpu_vignette_correction_with_facts,
-};
+pub use custom_profile::CustomVignetteProfile;
 pub use error::VignetteCorrectionError;
 pub use gain_map::{
-    CompactSpatialMapFingerprint, GainConversionFingerprint, PreparedFullResolutionFixedGainMap,
-    PreparedFullResolutionGainMapCache, PreparedFullResolutionGainMapCacheStats,
-    VignetteGainMapFingerprint,
+    CompactSpatialMapFingerprint, GainConversionFingerprint, VignetteGainMapFingerprint,
 };
 pub use gpu::{
-    GpuFullResolutionGainMapBinding, GpuLensShadingMapBinding, GpuUploadedFullResolutionGainMap,
-    GpuVignetteCorrectionBackend, GpuVignetteCorrectionDispatch, GpuVignetteCorrectionInput,
-    GpuVignetteCorrectionOutput, GpuVignetteCorrectionParams, GpuVignetteCorrectionResult,
-    GpuVignetteCorrectionStats, GpuVignetteCorrector, GpuVignetteGainMapUpload,
-    GpuVignetteGainMapUploadTimings, GpuVignettePackedU16DispatchInput,
-    gpu_vignette_correction_result_for_mode,
+    GpuUploadedFullResolutionGainMap, GpuVignetteCorrectionDispatch, GpuVignetteCorrectionOutput,
+    GpuVignetteCorrectionParams, GpuVignetteCorrectionStats, GpuVignetteCorrector,
+    GpuVignetteGainMapUpload, GpuVignetteGainMapUploadTimings, GpuVignettePackedU16DispatchInput,
 };
 pub use lens_map::{
     LensShadingMap, PreparedFixedLensShadingMap, PreparedLensShadingMap,
     lens_shading_map_for_policy, prepare_fixed_lens_shading_map, prepare_lens_shading_map,
     validate_bayer_lens_shading_map,
 };
-pub use math::{
-    android_rggb_source_plane_index, bayer_site_label, cfa_position_plane_index,
-    interpolated_fixed_gain, interpolated_gain, interpolated_prepared_gain,
-};
+pub use math::bayer_site_label;
 pub use metadata::{
     FixedPointVignetteInputFacts, VignetteCorrectionInputConfig, VignetteCorrectionInputFacts,
-    motioncam_pipe_f32_bayer_facts,
+    motioncam_pipe_f32_bayer_facts, motioncam_pipe_f32_bayer_facts_with_profile,
 };
 pub use pipe_f32_bayer::{
     GpuCorrectedF32BayerView, GpuPipeF32BayerDispatch, GpuPipeF32BayerDispatchStats,
@@ -60,7 +46,5 @@ pub use shader::{
     VIGNETTE_CORRECT_PACKED_U16_WGSL, VIGNETTE_CORRECT_WORKGROUP_SIZE,
     VIGNETTE_PACKED_U16_BYTES_PER_WORD, VIGNETTE_PACKED_U16_SAMPLES_PER_WORD,
 };
-pub use stats::{VignetteCorrectedFrameInfo, VignetteCorrectionStats, VignetteCorrectionTimings};
 
 pub(crate) const BAYER_CFA_PLANE_COUNT: usize = 4;
-pub(crate) const BYTES_PER_U16_SAMPLE: usize = 2;

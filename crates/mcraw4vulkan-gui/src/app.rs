@@ -1,4 +1,4 @@
-use mcraw4vulkan::movie_export::ExportOutputKind;
+use mcraw4vulkan::movie_export::{ExportOutputKind, PipeOutputRoot, gyroflow_project};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
@@ -31,7 +31,7 @@ use crate::dng_actions::{
     resolve_mcraw4vulkan_binary,
 };
 use crate::file_chooser::{self, FileChooserOutcome, FileChooserPoll, FileChooserStart};
-use crate::gui_settings::{DecodeMode, GuiSettings, OptimizerProfile, PreviewTiming};
+use crate::gui_settings::{DecodeMode, GuiSettings, OptimizerProfile, Preferences, PreviewTiming};
 use crate::lazy_loop::{LazyFrameDecision, LazyRepaintState, WaitMode, timeout_millis};
 use crate::main_view;
 use crate::optimizer_actions::{
@@ -44,6 +44,7 @@ use crate::playlist::{
     DesiredMountState, LiveMountState, Playlist, PlaylistAddSummary, PlaylistEntry,
 };
 use crate::playlist_store::{PlaylistLoadOutcome, PlaylistSaveOutcome, PlaylistStore};
+use crate::playlist_thumbnails::PlaylistThumbnails;
 use crate::preflight_view::{LineStatus, PREFLIGHT_PANEL_TITLE, PreflightViewModel};
 use crate::preview::{
     self, GuiPreview, PreviewFrameStatus, PreviewLogicalRect, PreviewPlaybackControl,
@@ -58,7 +59,6 @@ const SUBTITLE: &str = "GPU decoding of MotionCam RAW files";
 const SPLASH_IMAGE_BYTES: &[u8] = include_bytes!("../../../packaging/splash.png");
 const SPLASH_IMAGE_WIDTH: usize = 1600;
 const SPLASH_IMAGE_HEIGHT: usize = 347;
-const SPLASH_VERSION_LABEL: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
 const PREFLIGHT_SPLASH_MIN_VISIBLE_MS: u64 = 5_000;
 const FILE_CHOOSER_POLL_INTERVAL: Duration = Duration::from_millis(125);
 const DNG_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -86,6 +86,9 @@ pub fn run_with_options(
     // Resize and reconfigure requests are handled by the same event loop.
     let mut surface = Sdl2WgpuSurface::new(default_surface_config())?;
     let mut event_pump = surface.event_pump()?;
+    let _appearance_subscription = surface.event_subsystem()
+        .and_then(crate::desktop_appearance::start)
+        .map_err(|error| eprintln!("Desktop appearance unavailable: {error}"));
 
     println!("SDL video driver: {}", surface.current_video_driver());
     let adapter_info = surface.adapter_info().clone();
@@ -108,6 +111,13 @@ pub fn run_with_options(
     apply_pending_splash_window_size(&mut app, &mut surface)?;
     app.splash_texture = Some(splash_texture);
     app.load_playlist_from_store();
+    if let Some(playlist) = app.playlist_store.path() {
+        match Preferences::load_or_create(playlist) {
+            Ok(preferences) => app.settings.load_preferences(preferences),
+            Err(e) => app.report_preference_error("load", e),
+        }
+    }
+    style::set_appearance(&context, app.settings.appearance().theme_preference());
 
     render_splash_frame(
         &mut surface,
@@ -241,6 +251,24 @@ enum PipeBody {
     Export,
 }
 
+#[derive(Default)]
+struct SaveListDialog {
+    name: String,
+    error: Option<String>,
+    focused: bool,
+}
+
+#[derive(Default)]
+enum ChooserPurpose {
+    #[default]
+    Recordings,
+    LensProfile,
+    CustomVignette {
+        enable_on_select: bool,
+    },
+    PipeOutputFolder,
+}
+
 struct GuiApp {
     phase: AppPhase,
     preflight: PreflightViewModel,
@@ -248,6 +276,10 @@ struct GuiApp {
     ram_line: String,
     playlist: Playlist,
     playlist_store: PlaylistStore,
+    thumbnails: Option<PlaylistThumbnails>,
+    saved_lists: Vec<String>,
+    selected_list: Option<String>,
+    save_dialog: Option<SaveListDialog>,
     settings: GuiSettings,
     preview: GuiPreview,
     dng_processes: DngProcessController,
@@ -258,7 +290,7 @@ struct GuiApp {
     optimizer_binary: PathBuf,
     movie_export: crate::export_actions::GuiMovieExport,
     gyroflow: crate::export_actions::GyroflowControls,
-    choosing_lens_profile: bool,
+    chooser_purpose: ChooserPurpose,
     preview_area: Option<PreviewLogicalRect>,
     preview_fullscreen: bool,
     preview_fullscreen_exit_pending: bool,
@@ -440,6 +472,7 @@ enum RightPaneRequest {
 struct PreparedPreviewRequest {
     entry_id: u64,
     source_path: PathBuf,
+    custom_vignette: Option<mcraw4vulkan::CustomVignetteProfile>,
     display_name: String,
     settings: GuiSettings,
 }
@@ -471,6 +504,10 @@ impl GuiApp {
             ram_line,
             playlist: Playlist::new(),
             playlist_store: default_playlist_store(),
+            thumbnails: None,
+            saved_lists: Vec::new(),
+            selected_list: None,
+            save_dialog: None,
             settings: GuiSettings::default(),
             preview: GuiPreview::default(),
             dng_processes: DngProcessController::new(),
@@ -481,7 +518,7 @@ impl GuiApp {
             optimizer_binary: resolve_mcraw4vulkan_binary(),
             movie_export: crate::export_actions::GuiMovieExport::default(),
             gyroflow: crate::export_actions::GyroflowControls::default(),
-            choosing_lens_profile: false,
+            chooser_purpose: ChooserPurpose::Recordings,
             preview_area: None,
             preview_fullscreen: false,
             preview_fullscreen_exit_pending: false,
@@ -577,7 +614,11 @@ impl GuiApp {
 
     fn load_playlist_from_store(&mut self) {
         match self.playlist_store.load() {
-            PlaylistLoadOutcome::Missing => {}
+            PlaylistLoadOutcome::Missing => {
+                if let Err(error) = self.playlist_store.ensure_exists() {
+                    self.set_status(error);
+                }
+            }
             PlaylistLoadOutcome::Loaded { playlist } => {
                 let mounted_count = playlist
                     .entries()
@@ -585,7 +626,16 @@ impl GuiApp {
                     .filter(|entry| entry.desired_mount_state == DesiredMountState::Mounted)
                     .count();
                 self.playlist = playlist;
-                if mounted_count == 0 {
+                if self
+                    .playlist
+                    .gyroflow_lens_profile_path
+                    .as_ref()
+                    .is_some_and(|p| !p.is_file())
+                {
+                    self.set_status(
+                        "Saved lens profile unavailable. Reselect it in the PIPE panel.",
+                    );
+                } else if mounted_count == 0 {
                     self.set_status("Playlist loaded.");
                 } else {
                     self.set_status(
@@ -596,6 +646,194 @@ impl GuiApp {
             PlaylistLoadOutcome::Unavailable { message }
             | PlaylistLoadOutcome::Invalid { message } => self.set_status(message),
         }
+        self.refresh_saved_lists();
+        if self.playlist_store.path().is_some() {
+            self.enable_thumbnails();
+        }
+    }
+
+    fn refresh_saved_lists(&mut self) {
+        match self.playlist_store.names() {
+            Ok(names) => {
+                if self
+                    .selected_list
+                    .as_ref()
+                    .is_some_and(|name| !names.contains(name))
+                {
+                    self.selected_list = None;
+                }
+                self.saved_lists = names;
+            }
+            Err(error) => self.set_status(error),
+        }
+    }
+
+    fn thumbnail_cache(&self) -> Result<mcraw4vulkan::thumbnails::Cache, String> {
+        let path = self
+            .playlist_store
+            .path()
+            .ok_or("Playlist location is unavailable.")?;
+        mcraw4vulkan::thumbnails::Cache::beside_playlist(path).map_err(|e| e.to_string())
+    }
+
+    fn enable_thumbnails(&mut self) {
+        let result = self.thumbnail_cache().and_then(|cache| {
+            let mut thumbnails = PlaylistThumbnails::start(&cache)?;
+            thumbnails.queue(
+                self.playlist
+                    .entries()
+                    .iter()
+                    .map(|e| e.source_path.clone()),
+            )?;
+            Ok(thumbnails)
+        });
+        match result {
+            Ok(thumbnails) => self.thumbnails = Some(thumbnails),
+            Err(error) => self.set_status(error),
+        }
+    }
+
+    fn discard_thumbnail_references(&mut self) {
+        self.thumbnails = None;
+        for entry in self.playlist.entries_mut() {
+            entry.thumbnail_path = None;
+        }
+    }
+
+    fn clear_thumbnails(&mut self) {
+        match self
+            .thumbnail_cache()
+            .and_then(|cache| cache.clear().map_err(|e| e.to_string()))
+        {
+            Ok(()) => {
+                self.discard_thumbnail_references();
+                self.set_status("Thumbnails cleared.");
+            }
+            Err(error) => self.set_status(error),
+        }
+    }
+
+    fn poll_thumbnails(&mut self, ctx: &Context, now: Instant) {
+        let Some(thumbnails) = &mut self.thumbnails else {
+            return;
+        };
+        if thumbnails.cleared(now) {
+            self.discard_thumbnail_references();
+            return;
+        }
+        let (completed, error) = thumbnails.receive(ctx, &mut self.playlist);
+        ctx.request_repaint_after(thumbnails.repaint_interval());
+        if let Some(message) = error {
+            self.set_status(message);
+        }
+        if let Some(path) = self.playlist_store.path() {
+            if let Err(error) =
+                mcraw4vulkan::playlist_store::update_thumbnail_paths(path, &completed)
+            {
+                self.set_status(format!("Could not save thumbnail references: {error}"));
+            }
+        }
+    }
+
+    fn remove_selected_playlist(&mut self) {
+        let Some(name) = self.selected_list.as_deref() else {
+            return;
+        };
+        match self.playlist_store.remove_named(name) {
+            Ok(()) => {
+                self.saved_lists.retain(|saved| saved != name);
+                self.set_status(format!("Removed saved playlist {name}."));
+                self.selected_list = None;
+            }
+            Err(error) => self.set_status(error),
+        }
+        self.refresh_saved_lists();
+    }
+
+    fn restore_playlist(&mut self, name: &str) {
+        if self.dng_processes.has_active_work() || self.mount_all_dngs_active() {
+            self.set_status("Unmount active DNGs before loading another playlist.");
+            return;
+        }
+        if self.preview.needs_frame_work() {
+            self.set_status("Stop Preview before loading another playlist.");
+            return;
+        }
+        match self.playlist_store.restore_named(name) {
+            Ok(playlist) => {
+                if matches!(self.chooser_purpose, ChooserPurpose::CustomVignette { .. }) {
+                    if let Some(chooser) = &mut self.pending_file_chooser {
+                        chooser.cancel();
+                    }
+                }
+                self.pending_right_pane_request = None;
+                if self.pipe_body == PipeBody::Example {
+                    self.clear_pipe_example();
+                }
+                self.playlist = playlist;
+                self.selected_list = Some(name.into());
+                self.set_status(format!("Loaded playlist {name}."));
+                if let Some(previous) = self.thumbnails.take() {
+                    if previous.is_current() {
+                        self.enable_thumbnails();
+                    }
+                }
+            }
+            Err(error) => self.set_status(error),
+        }
+    }
+
+    fn draw_save_list_dialog(&mut self, ctx: &Context) {
+        let Some(dialog) = &mut self.save_dialog else {
+            return;
+        };
+        let mut save = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("save-playlist-dialog")).show(ctx, |ui| {
+            ui.heading("Save Playlist");
+            ui.label("Playlist name");
+            let input = ui.text_edit_singleline(&mut dialog.name);
+            if !dialog.focused {
+                input.request_focus();
+                dialog.focused = true;
+            }
+            if let Some(error) = &dialog.error {
+                ui.label(error);
+            }
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked()
+                    || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            self.save_dialog = None;
+        } else if save {
+            let name = dialog.name.trim().to_owned();
+            match self.playlist_store.save_named(&name) {
+                Ok(()) => {
+                    self.save_dialog = None;
+                    self.refresh_saved_lists();
+                    self.set_status(format!("Saved playlist {name}."));
+                    self.selected_list = Some(name);
+                }
+                Err(error) => dialog.error = Some(error),
+            }
+        }
+    }
+
+    fn set_custom_vignette_selection(&mut self, enabled: bool, path: Option<PathBuf>) -> bool {
+        if let Err(error) = self
+            .playlist_store
+            .save_custom_vignette(enabled, path.as_deref())
+        {
+            self.set_status(error);
+            return false;
+        }
+        self.playlist.custom_vignette_enabled = enabled;
+        self.playlist.custom_vignette_map = path;
+        self.refresh_pipe_example_if_visible();
+        true
     }
 
     fn save_playlist_after_mutation(&mut self) -> bool {
@@ -611,6 +849,7 @@ impl GuiApp {
 
     fn ui(&mut self, context: &Context, now: Instant) {
         style::select_density(context);
+        self.poll_thumbnails(context, now);
         if self.movie_export.needs_poll() || self.pending_pipe_example.is_some() {
             context.request_repaint_after(FILE_CHOOSER_POLL_INTERVAL);
         }
@@ -638,14 +877,14 @@ impl GuiApp {
 
         if self.preview_fullscreen {
             CentralPanel::default()
-                .frame(Frame::new().fill(style::background()))
+                .frame(Frame::new().fill(context.style().visuals.panel_fill))
                 .show(context, |_ui| {});
             self.admit_movie_export_retry();
             return;
         }
 
         CentralPanel::default()
-            .frame(Frame::new().fill(style::background()))
+            .frame(Frame::new().fill(context.style().visuals.panel_fill))
             .show(context, |ui| {
                 if self.quit_requested {
                     ui.disable();
@@ -658,6 +897,7 @@ impl GuiApp {
                     | AppPhase::PreflightMountWarning => self.preflight_splash(ui),
                 }
             });
+        self.draw_save_list_dialog(context);
         self.draw_startup_mount_warning(context, now);
         self.draw_macos_mount_limit_warning(context);
         // Deliver only after this frame's Cancel/close controls have invalidated stale work.
@@ -723,22 +963,26 @@ impl GuiApp {
     }
 
     fn main_gui(&mut self, ui: &mut egui::Ui) {
+        let short_header = ui.ctx().screen_rect().height() < 720.0;
         ui.add_space(style::metrics(ui).margin());
         ui.horizontal(|ui| {
             ui.add_space(style::metrics(ui).margin());
-            ui.vertical(|ui| {
-                ui.add_space(style::metrics(ui).space(2.0));
-                ui.label(
-                    RichText::new(WINDOW_TITLE)
-                        .size(style::metrics(ui).font(style::HEADING_FONT_SIZE))
-                        .color(style::header_text()),
-                );
-                ui.label(
-                    RichText::new(SUBTITLE)
-                        .size(style::metrics(ui).font(style::BODY_FONT_SIZE))
-                        .color(style::body_text()),
-                );
-            });
+            let title = RichText::new(WINDOW_TITLE)
+                .size(style::metrics(ui).font(style::HEADING_FONT_SIZE))
+                .color(ui.visuals().strong_text_color());
+            let subtitle = RichText::new(SUBTITLE)
+                .size(style::metrics(ui).font(style::BODY_FONT_SIZE))
+                .color(ui.visuals().text_color());
+            if short_header {
+                ui.label(title);
+                ui.label(subtitle);
+            } else {
+                ui.vertical(|ui| {
+                    ui.add_space(style::metrics(ui).space(2.0));
+                    ui.label(title);
+                    ui.label(subtitle);
+                });
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(style::metrics(ui).margin());
                 let response = ui.add_sized(
@@ -750,7 +994,9 @@ impl GuiApp {
                 }
             });
         });
-        ui.add_space(style::metrics(ui).space(14.0));
+        if !short_header {
+            ui.add_space(style::metrics(ui).space(14.0));
+        }
         draw_divider(ui);
         self.main_skeleton(ui);
     }
@@ -761,8 +1007,8 @@ impl GuiApp {
             let width = ui.available_width().clamp(320.0, style::SPLASH_PANEL_WIDTH);
             ui.set_width(width);
             Frame::new()
-                .fill(style::panel())
-                .stroke(Stroke::new(1.0, style::divider()))
+                .fill(ui.visuals().window_fill)
+                .stroke(Stroke::new(1.0_f32, ui.visuals().window_stroke.color))
                 .corner_radius(4)
                 .inner_margin(24)
                 .show(ui, |ui| {
@@ -784,7 +1030,7 @@ impl GuiApp {
         ui.label(
             RichText::new(PREFLIGHT_PANEL_TITLE)
                 .size(style::metrics(ui).font(style::PANEL_TITLE_FONT_SIZE))
-                .color(style::header_text()),
+                .color(ui.visuals().strong_text_color()),
         );
         ui.add_space(style::metrics(ui).space(6.0));
         draw_divider(ui);
@@ -793,7 +1039,7 @@ impl GuiApp {
         let status_color = if self.preflight.ready {
             style::bright_blue()
         } else {
-            style::header_text()
+            ui.visuals().strong_text_color()
         };
         ui.label(
             RichText::new(&self.preflight.status_line)
@@ -801,14 +1047,14 @@ impl GuiApp {
                 .color(status_color),
         );
         ui.label(
-            RichText::new(SPLASH_VERSION_LABEL)
+            RichText::new(format!("Version {}", mcraw4vulkan::RELEASE_LABEL))
                 .size(style::metrics(ui).font(style::SMALL_FONT_SIZE))
-                .color(style::body_text()),
+                .color(ui.visuals().text_color()),
         );
         ui.label(
             RichText::new(&self.preflight.detail_line)
                 .size(style::metrics(ui).font(style::DETAIL_FONT_SIZE))
-                .color(style::muted_text()),
+                .color(style::muted_text(ui.visuals())),
         );
         ui.add_space(style::metrics(ui).space(16.0));
         draw_detail_line(ui, &self.ram_line, LineStatus::Informational);
@@ -845,13 +1091,9 @@ impl GuiApp {
             .as_ref()
             .is_none_or(|(old, _)| *old != key)
         {
-            let mut sizes = [0.0; 7];
+            let mut sizes = [0.0; 5];
             for (section, size) in sizes.iter_mut().enumerate() {
-                let width = if matches!(section, 0 | 2 | 3 | 5) {
-                    primary
-                } else {
-                    options
-                };
+                let width = if section == 1 { options } else { primary };
                 let mut measure = measure_root.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("control-measure", section))
@@ -863,20 +1105,10 @@ impl GuiApp {
                 measure.set_width_range(width..=width);
                 match section {
                     0 => self.draw_playlist_section(&mut measure, 0.0),
-                    1 => {
-                        draw_more_options_top_settings(&mut measure, &mut self.settings, false);
-                    }
+                    1 => self.draw_more_options_sections(&mut measure),
                     2 => self.draw_quick_preview_primary_section(&mut measure),
                     3 => self.draw_dng_primary_section(&mut measure),
-                    4 => {
-                        draw_quick_preview_options(&mut measure, &mut self.settings);
-                    }
-                    5 => {
-                        draw_playlist_status_area(&mut measure, None);
-                    }
-                    _ => {
-                        draw_optimizer_settings(&mut measure, &mut self.settings, false);
-                    }
+                    _ => draw_playlist_status_area(&mut measure, None),
                 }
                 *size = measure.min_rect().height();
             }
@@ -885,18 +1117,10 @@ impl GuiApp {
                 key,
                 main_view::ControlHeights {
                     playlist_fixed: sizes[0],
-                    settings: sizes[1].ceil() + 1.0,
-                    quick: sizes[2].max(sizes[4]).ceil() + padding + 1.0,
-                    dng: sizes[3]
-                        .max(if density == style::Density::Compact {
-                            sizes[6]
-                        } else {
-                            0.0
-                        })
-                        .ceil()
-                        + padding
-                        + 1.0,
-                    status: sizes[5].ceil(),
+                    options_body: sizes[1].ceil() + 1.0,
+                    quick: sizes[2].ceil() + padding + 1.0,
+                    dng: sizes[3].ceil() + padding + 1.0,
+                    status: sizes[4].ceil(),
                     footer: density.font(34.0).ceil() + padding,
                 },
             ));
@@ -1110,7 +1334,11 @@ impl GuiApp {
             .flatten()
             .map(|cell| {
                 ui.painter()
-                    .layout_no_wrap(cell.label.to_owned(), font.clone(), style::body_text())
+                    .layout_no_wrap(
+                        cell.label.to_owned(),
+                        font.clone(),
+                        ui.visuals().text_color(),
+                    )
                     .size()
                     .x
             })
@@ -1130,7 +1358,7 @@ impl GuiApp {
                 let mut job = egui::text::LayoutJob::simple(
                     cell.label.to_owned(),
                     font.clone(),
-                    visual_button_paint(cell.selected, cell.stroke_style).text_color,
+                    visual_button_paint(ui.visuals(), cell.selected, cell.stroke_style).text_color,
                     (width - 8.0).max(0.0),
                 );
                 job.halign = Align::Center;
@@ -1174,6 +1402,7 @@ impl GuiApp {
         draw_section_title(ui, "Gyroflow Options");
         ui.add_space(style::metrics(ui).space(8.0));
         self.draw_gyroflow_actions(ui, width, height, gap);
+        self.draw_pipe_output_folder(ui, width, height);
         ui.add_space(style::metrics(ui).space(16.0));
         if movie_clicked {
             self.show_movie_export(false, ExportOutputKind::ProRes4444);
@@ -1201,10 +1430,10 @@ impl GuiApp {
         ui.horizontal(|ui| {
             if gyroflow_button(ui, "Gyroflow Lens Profile", false,
                 editable && self.pending_file_chooser.is_none(), width, height)
-                .on_hover_text("Select lens calibration JSON. Each recording needs its own same-stem GCSV beside it.")
+                .on_hover_text("Select lens calibration JSON. Embedded motion or an exact sibling GCSV is discovered automatically.")
                 .clicked() && self.admit_file_chooser() {
-                self.choosing_lens_profile = true;
-                self.apply_file_chooser_start(file_chooser::start_lens_profile_chooser());
+                self.chooser_purpose = ChooserPurpose::LensProfile;
+                self.apply_file_chooser_start(file_chooser::start_json_file_chooser());
             }
             if gyroflow_button(ui, "Rolling Shutter", self.gyroflow.rolling_shutter,
                 editable, width, height)
@@ -1214,7 +1443,7 @@ impl GuiApp {
             }
             ui.allocate_ui_with_layout(vec2(width, height), Layout::left_to_right(Align::Center), |ui| {
                 let unit_width = ui.painter().layout_no_wrap("ms".into(),
-                    egui::TextStyle::Body.resolve(ui.style()), style::body_text()).size().x;
+                    egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color()).size().x;
                 let entry_width = (width - gap - unit_width).max(0.0);
                 let previous_readout = self.gyroflow.readout.clone();
                 let response = ui.add_enabled(editable && self.gyroflow.rolling_shutter,
@@ -1228,22 +1457,22 @@ impl GuiApp {
                     let _ = self.gyroflow.commit_readout();
                 }
                 if let Err(message) = self.gyroflow.effective_readout() {
-                    ui.painter().rect_stroke(response.rect, 2, egui::Stroke::new(1.0, ui.visuals().error_fg_color), StrokeKind::Inside);
+                    ui.painter().rect_stroke(response.rect, 2, egui::Stroke::new(1.0_f32, ui.visuals().error_fg_color), StrokeKind::Inside);
                     response.on_hover_text(message);
                 }
                 ui.label("ms");
             });
         });
         let filename = self
-            .gyroflow
-            .lens_profile
+            .playlist
+            .gyroflow_lens_profile_path
             .as_ref()
             .and_then(|p| p.file_name())
             .unwrap_or_default()
             .to_string_lossy();
         let full_path = self
-            .gyroflow
-            .lens_profile
+            .playlist
+            .gyroflow_lens_profile_path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
@@ -1255,7 +1484,7 @@ impl GuiApp {
         let mut job = egui::text::LayoutJob::simple(
             filename.into_owned(),
             egui::TextStyle::Body.resolve(ui.style()),
-            style::body_text(),
+            ui.visuals().text_color(),
             (rect.width() - 8.0).max(0.0),
         );
         job.wrap.max_rows = 1;
@@ -1263,25 +1492,23 @@ impl GuiApp {
         ui.painter().with_clip_rect(rect).galley(
             rect.left_center() + vec2(4.0, -galley.size().y / 2.0),
             galley,
-            style::body_text(),
+            ui.visuals().text_color(),
         );
         response.on_hover_text(full_path);
-        let ready = available
-            && self.gyroflow.lens_profile.is_some()
-            && self.gyroflow.effective_readout().is_ok();
-        let guidance = if self.gyroflow.lens_profile.is_none() {
-            "Select a Gyroflow lens profile first."
+        let ready = available && self.gyroflow.effective_readout().is_ok();
+        let guidance = if self.playlist.gyroflow_lens_profile_path.is_none() {
+            "Motion is checked before a matching lens profile is requested."
         } else {
             self.gyroflow.effective_readout().err().unwrap_or("")
         };
         let [single, all] = ui.horizontal(|ui| {
             let single = gyroflow_button(ui, "Gyroflow Movie", false,
                 ready && self.playlist.selected_path().is_some(), width, height)
-                .on_hover_text(format!("Creates a .gyroflow project for the highlighted recording for the editor’s OFX plugin. Each recording needs its own sibling GCSV. Temporary analysis media is removed automatically. {guidance}"))
+                .on_hover_text(format!("Creates a .gyroflow project for the highlighted recording for the editor’s OFX plugin. Embedded motion or an exact sibling GCSV is discovered automatically. Temporary analysis media is removed automatically. {guidance}"))
                 .clicked();
             let all = gyroflow_button(ui, "Gyroflow All Movies", false,
                 ready && !self.playlist.is_empty(), width, height)
-                .on_hover_text(format!("Creates .gyroflow projects for all playlist recordings, even across directories. Each recording needs its own sibling GCSV. Temporary analysis media is removed automatically. {guidance}"))
+                .on_hover_text(format!("Creates .gyroflow projects for all playlist recordings, even across directories. Embedded motion or an exact sibling GCSV is discovered automatically. Temporary analysis media is removed automatically. {guidance}"))
                 .clicked();
             ui.allocate_exact_size(vec2(width, height), Sense::empty());
             [single, all]
@@ -1294,26 +1521,91 @@ impl GuiApp {
         }
     }
 
-    fn gyroflow_request(
-        &mut self,
-        all: bool,
-    ) -> Result<mcraw4vulkan::movie_export::gyroflow_project::ProjectRequest, String> {
-        self.movie_export_admission().map_err(str::to_owned)?;
-        let readout = self.gyroflow.commit_readout()?;
-        let profile = self
-            .gyroflow
-            .lens_profile
-            .clone()
-            .ok_or("Select a Gyroflow lens profile first.")?;
-        let paths = self.movie_export_paths(all);
-        if paths.is_empty() {
-            return Err("No playlist file is available for export.".into());
+    fn draw_pipe_output_folder(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
+        let enabled = self.pending_file_chooser.is_none() && !self.quit_requested;
+        ui.horizontal(|ui| {
+            if gyroflow_button(ui, "Pipe Output Folder", false, enabled, width, height)
+                .on_hover_text("Choose the parent of the mcraw4vulkan output directory.")
+                .clicked()
+                && self.admit_file_chooser()
+            {
+                self.chooser_purpose = ChooserPurpose::PipeOutputFolder;
+                self.apply_file_chooser_start(file_chooser::start_pipe_output_folder_chooser());
+            }
+            let can_reset = enabled && self.playlist.pipe_output_folder_location.is_some();
+            if ui
+                .add_enabled_ui(can_reset, |ui| {
+                    gyroflow_button(ui, "Default", false, true, width, height)
+                        .on_hover_text("Use the home mcraw4vulkan folder for future exports.")
+                })
+                .inner
+                .clicked()
+            {
+                self.set_pipe_output_parent(None);
+            }
+            let root = mcraw4vulkan::movie_export::pipe_output_root(
+                self.playlist.pipe_output_folder_location.as_deref(),
+            )
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| e.to_string());
+            ui.add(egui::Label::new(&root).truncate())
+                .on_hover_text(root);
+        });
+    }
+
+    fn set_pipe_output_parent(&mut self, parent: Option<&Path>) {
+        let result = (|| {
+            let path = self
+                .playlist_store
+                .path()
+                .ok_or("Playlist storage is unavailable.")?;
+            let root = mcraw4vulkan::playlist_store::select_pipe_output_folder(path, parent)
+                .map_err(|e| format!("Could not set Pipe Output Folder: {e:#}"))?;
+            self.playlist.pipe_output_folder_location =
+                parent.and_then(|_| root.path().parent().map(Path::to_owned));
+            Ok::<_, String>(())
+        })();
+        match result {
+            Ok(()) => self.set_status("Pipe Output Folder updated."),
+            Err(error) => self.set_status(error),
         }
-        Ok(self.movie_export.new_project_request(
-            paths,
-            profile,
+    }
+
+    fn refresh_pipe_output_folder(&mut self) {
+        if let Some(path) = self.playlist_store.path() {
+            match mcraw4vulkan::playlist_store::load_pipe_output_folder_location(path) {
+                Ok(parent) => self.playlist.pipe_output_folder_location = parent,
+                Err(error) => self.set_status(format!(
+                    "Could not read Pipe Output Folder in {}: {error}",
+                    path.display()
+                )),
+            }
+        }
+    }
+
+    fn current_pipe_output_root(&self) -> Result<PipeOutputRoot, String> {
+        match self.playlist_store.path() {
+            Some(path) => mcraw4vulkan::playlist_store::load_pipe_output_root(path),
+            None => mcraw4vulkan::movie_export::admitted_output_root(
+                self.playlist.pipe_output_folder_location.as_deref(),
+                None,
+            ),
+        }
+        .map_err(|error| format!("{error:#}"))
+    }
+
+    fn gyroflow_request(&mut self, all: bool) -> Result<gyroflow_project::ProjectRequest, String> {
+        let request = self.export_request(all, Some(pipe_example::current_command_target()))?;
+        let readout = self.gyroflow.commit_readout()?;
+        Ok(crate::export_actions::GuiMovieExport::project_request(
+            request,
+            self.playlist.gyroflow_lens_profile_path.clone(),
             readout,
-            pipe_example::export_settings(self.settings.optimizer_profile),
+            if all {
+                gyroflow_project::LensIntent::Batch
+            } else {
+                gyroflow_project::LensIntent::Manual
+            },
         ))
     }
 
@@ -1347,7 +1639,14 @@ impl GuiApp {
             return;
         }
         self.pipe_vignette = !self.pipe_vignette;
-        if self.pipe_body == PipeBody::Example {
+        self.refresh_pipe_example_if_visible();
+    }
+
+    fn refresh_pipe_example_if_visible(&mut self) {
+        if self.right_pane_owner == RightPaneOwner::PipeExample
+            && self.pipe_body == PipeBody::Example
+            && self.pending_right_pane_request.is_none()
+        {
             if let Some(request) = self.prepare_pipe_request() {
                 self.pipe_example = Some(request.panel);
             }
@@ -1373,20 +1672,44 @@ impl GuiApp {
         }
     }
 
-    fn start_movie_export(&mut self, all: bool, output_kind: ExportOutputKind) {
+    fn export_request(
+        &self,
+        all: bool,
+        project_target: Option<pipe_example::CommandTarget>,
+    ) -> Result<mcraw4vulkan::movie_export::ExportRequest, String> {
+        self.movie_export_admission().map_err(str::to_owned)?;
         let paths = self.movie_export_paths(all);
         if paths.is_empty() {
-            self.set_status("No playlist file is available for export.");
-            return;
+            return Err("No playlist file is available for export.".into());
         }
         let options = pipe_example::export_options(
             self.settings.decode_mode(),
             self.settings.optimizer_profile,
             self.pipe_vignette,
         );
-        let mut request = self.movie_export.new_request(paths, options);
-        request.output_kind = output_kind;
-        self.admit_movie_export(request);
+        let output_root = match project_target.and_then(gyroflow_project::fixed_output_root) {
+            Some(root) => root.map_err(|error| format!("{error:#}"))?,
+            None => self.current_pipe_output_root()?,
+        };
+        Ok(self.movie_export.new_request(
+            output_root,
+            paths,
+            options,
+            self.playlist.admit_custom_vignette(options.vignette)?,
+        ))
+    }
+
+    fn start_movie_export(&mut self, all: bool, output_kind: ExportOutputKind) {
+        match self.export_request(all, None) {
+            Ok(mut request) => {
+                request.output_kind = output_kind;
+                self.admit_movie_export(request);
+            }
+            Err(error) => {
+                self.movie_export.message = Some(error.clone());
+                self.set_status(error);
+            }
+        }
     }
 
     fn movie_export_admission(&self) -> Result<(), &'static str> {
@@ -1432,6 +1755,7 @@ impl GuiApp {
         if !self.pipe_navigation_available() {
             return;
         }
+        self.refresh_pipe_output_folder();
         self.request_right_pane_owner(RightPaneRequest::ShowPipeAbout);
     }
 
@@ -1447,6 +1771,26 @@ impl GuiApp {
         self.status_message = Some(message.into());
     }
 
+    fn report_preference_error(&mut self, action: &str, error: std::io::Error) {
+        let message = format!("Could not {action} gui-settings.json: {error}");
+        eprintln!("{message}");
+        self.set_status(message);
+    }
+
+    fn update_preferences(&mut self, change: impl FnOnce(&mut Preferences)) {
+        if let Some(playlist) = self.playlist_store.path() {
+            if let Err(error) = Preferences::update(playlist, change) {
+                self.report_preference_error("save", error);
+            }
+        }
+    }
+
+    fn toggle_quick_preview_vignette(&mut self) {
+        self.settings.toggle_quick_preview_vignette();
+        let enabled = self.settings.quick_preview_vignette;
+        self.update_preferences(|prefs| prefs.quick_preview_vignette_correction = enabled);
+    }
+
     fn prepare_preview_request(&mut self) -> Option<PreparedPreviewRequest> {
         if self.movie_export.is_running() {
             self.set_status("Wait for movie export to finish or cancel it.");
@@ -1460,8 +1804,19 @@ impl GuiApp {
             self.set_status(preview::NO_SELECTION_MESSAGE);
             return None;
         };
+        let custom_vignette = match self
+            .playlist
+            .admit_custom_vignette(self.settings.quick_preview_vignette)
+        {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.set_status(error);
+                return None;
+            }
+        };
         Some(PreparedPreviewRequest {
             entry_id: entry.id,
+            custom_vignette,
             source_path: entry.source_path.clone(),
             display_name: entry.display_name.clone(),
             settings: self.settings,
@@ -1473,11 +1828,21 @@ impl GuiApp {
             self.set_status(pipe_example::NO_SELECTED_FILE_MESSAGE);
             return None;
         };
+        let custom_map = match self.playlist.custom_vignette_path(self.pipe_vignette) {
+            Ok(path) => path.map(Path::to_owned),
+            Err(error) => {
+                self.pending_pipe_example = None;
+                return Some(PreparedPipeRequest {
+                    panel: PipeExamplePanel::Error(error),
+                });
+            }
+        };
         self.pending_pipe_example = Some(pipe_example::PendingPipeExample::start(
             entry.source_path.clone(),
             self.settings.decode_mode(),
             self.settings.optimizer_profile,
             self.pipe_vignette,
+            custom_map,
         ));
         let panel = PipeExamplePanel::Message("Preparing PIPE example…".into());
         Some(PreparedPipeRequest { panel })
@@ -1616,10 +1981,14 @@ impl GuiApp {
             }
             RightPaneRequest::ShowPipeExample(request) => {
                 self.pipe_body = PipeBody::Example;
+                if let PipeExamplePanel::Error(message) = &request.panel {
+                    self.set_status(message.clone());
+                } else {
+                    self.set_status("Pipe Example ready.");
+                }
                 self.pipe_example = Some(request.panel);
                 self.optimizer.release_panel();
                 self.right_pane_owner = RightPaneOwner::PipeExample;
-                self.set_status("Pipe Example ready.");
                 true
             }
             RightPaneRequest::StartOptimizer(request) => {
@@ -1637,6 +2006,7 @@ impl GuiApp {
         let message = self.preview.start_with_timing(
             Some((request.source_path.as_path(), request.display_name.as_str())),
             &request.settings,
+            request.custom_vignette,
         );
         if self.preview.is_running() {
             self.pipe_example = None;
@@ -1700,11 +2070,11 @@ impl GuiApp {
             return true;
         }
 
-        if self.right_pane_owner == RightPaneOwner::Optimizer
-            && !self.optimizer.is_running()
-            && let Some(request) = self.pending_right_pane_request.take()
-        {
-            return self.activate_right_pane_request(request, RightPaneActivation::AfterTeardown);
+        if self.right_pane_owner == RightPaneOwner::Optimizer && !self.optimizer.is_running() {
+            if let Some(request) = self.pending_right_pane_request.take() {
+                return self
+                    .activate_right_pane_request(request, RightPaneActivation::AfterTeardown);
+            }
         }
 
         false
@@ -1818,10 +2188,20 @@ impl GuiApp {
             self.set_status("Wait for Mount all DNGs to finish.");
             return false;
         }
+        let first_new = self.playlist.len();
         let summary = self.playlist.add_dropped_paths(paths);
         self.set_drop_summary_status(summary);
         if summary.accepted > 0 {
             self.save_playlist_after_mutation();
+            if let Some(thumbnails) = &mut self.thumbnails {
+                if let Err(error) = thumbnails.queue(
+                    self.playlist.entries()[first_new..]
+                        .iter()
+                        .map(|e| e.source_path.clone()),
+                ) {
+                    self.set_status(error);
+                }
+            }
         }
         summary.accepted > 0 || summary.rejected > 0
     }
@@ -1900,18 +2280,38 @@ impl GuiApp {
         }
 
         let removed = self.playlist.clear_entries();
+        if let Some(thumbnails) = &mut self.thumbnails {
+            thumbnails.remove_all();
+        }
         self.clear_pipe_example();
         if self.save_playlist_after_mutation() {
             self.set_status(format!("Removed {removed} playlist file(s)."));
         }
     }
 
-    fn dng_flags(&self) -> DngCliFlags {
-        DngCliFlags {
+    fn dng_flags(&mut self) -> Option<DngCliFlags> {
+        let admitted = self
+            .playlist
+            .admit_custom_vignette(self.settings.dng_vignette);
+        let custom_vignette = match admitted.and_then(|profile| {
+            profile
+                .as_ref()
+                .map(mcraw4vulkan::dng_mount::DngVignetteSnapshot::stage)
+                .transpose()
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.set_status(error);
+                return None;
+            }
+        };
+        Some(DngCliFlags {
             decode: self.settings.decode_mode(),
             vignette: self.settings.dng_vignette,
             optimizer_profile: self.settings.optimizer_profile,
-        }
+            custom_vignette,
+        })
     }
 
     fn selected_dng_entry(&self) -> Option<DngMountRequest> {
@@ -1962,7 +2362,10 @@ impl GuiApp {
         };
 
         let display_name = request.display_name.clone();
-        match self.start_dng_mount(request, self.dng_flags()) {
+        let Some(flags) = self.dng_flags() else {
+            return;
+        };
+        match self.start_dng_mount(request, flags) {
             Ok(()) => self.set_status(format!("Mounting DNG: {display_name}")),
             Err(error) => self.set_status(error.selected_status()),
         }
@@ -2040,11 +2443,13 @@ impl GuiApp {
         }
         self.save_playlist_after_mutation();
 
-        let spec = DngCommandSpec::mount(self.dng_binary.clone(), flags, &request.source_path);
-        match self
-            .dng_processes
-            .start_mount(request.entry_id, request.display_name.clone(), &spec)
-        {
+        let spec = DngCommandSpec::mount(self.dng_binary.clone(), &flags, &request.source_path);
+        match self.dng_processes.start_mount(
+            request.entry_id,
+            request.display_name.clone(),
+            &spec,
+            flags.custom_vignette,
+        ) {
             Ok(()) => Ok(()),
             Err(error) => {
                 if let Some(entry) = self.playlist.entry_mut_by_id(request.entry_id) {
@@ -2111,7 +2516,9 @@ impl GuiApp {
             .map(DngMountRequest::from_entry)
             .collect::<VecDeque<_>>();
         let playlist_count = pending.len();
-        let dng_flags = self.dng_flags();
+        let Some(dng_flags) = self.dng_flags() else {
+            return;
+        };
         self.mount_all_dngs_batch = Some(MountAllDngsBatch::new(pending, dng_flags));
 
         if self
@@ -2210,7 +2617,7 @@ impl GuiApp {
         batch.current_entry_id = None;
         let ordinal = batch.next_mount_ordinal();
         let total = batch.total;
-        let flags = batch.dng_flags;
+        let flags = batch.dng_flags.clone();
         let request = batch.pending.pop_front()?;
         Some((request, flags, ordinal, total))
     }
@@ -2266,15 +2673,21 @@ impl GuiApp {
         let succeeded = batch.succeeded;
         let failed = batch.failures.len();
         let total = batch.total;
-        if succeeded == total {
-            self.set_status(format!("Mounted all {total} DNGs."));
+        let mut summary = if succeeded == total {
+            format!("Mounted all {total} DNGs.")
         } else if succeeded == 0 {
-            self.set_status(format!("Could not mount any of {total} DNGs."));
+            format!("Could not mount any of {total} DNGs.")
         } else {
-            self.set_status(format!(
-                "Mounted {succeeded} of {total} DNGs; {failed} failed."
-            ));
+            format!("Mounted {succeeded} of {total} DNGs; {failed} failed.")
+        };
+        if let Some(error) = batch
+            .failures
+            .iter()
+            .find(|e| e.reason.starts_with("custom vignette map: "))
+        {
+            summary.push_str(&format!(" {}: {}", error.display_name, error.reason));
         }
+        self.set_status(summary);
     }
 
     fn duplicate_live_source_exists(&self, selected_id: u64, selected_path: &Path) -> bool {
@@ -2354,17 +2767,28 @@ impl GuiApp {
                     let _ = self
                         .playlist
                         .set_live_mount_state(entry_id, LiveMountState::Error);
+                    // The companion appends the backend cause to its normal stderr diagnostic.
+                    let profile_error = status.rsplit(" | ").next().and_then(|last| {
+                        last.find("custom vignette map: ")
+                            .map(|start| &last[start..])
+                    });
+                    if let Some(reason) = profile_error {
+                        eprintln!("{display_name}: {reason}");
+                    }
                     if self.record_current_mount_all_failure(
                         entry_id,
                         display_name.clone(),
-                        "mount ended before it became active".to_string(),
+                        profile_error
+                            .unwrap_or("mount ended before it became active")
+                            .to_owned(),
                     ) {
                         self.start_next_mount_all_dng();
                         return;
                     }
-                    self.set_status(format!(
-                        "DNG action failed: mount for {display_name} ended before it became active, exited with {status}"
-                    ));
+                    self.set_status(match profile_error {
+                        Some(reason) => format!("{display_name}: {reason}"),
+                        None => format!("DNG action failed: mount for {display_name} ended before it became active, exited with {status}"),
+                    });
                 }
             }
             DngProcessEvent::ActionExited {
@@ -2621,6 +3045,26 @@ impl GuiApp {
         self.apply_file_chooser_start(file_chooser::start_mcraw_file_chooser())
     }
 
+    fn change_custom_vignette(
+        &mut self,
+        toggle: bool,
+        start_chooser: impl FnOnce() -> FileChooserStart,
+    ) {
+        if !self.admit_file_chooser() {
+            return;
+        }
+        let enabled = self.playlist.custom_vignette_enabled;
+        let path = &self.playlist.custom_vignette_map;
+        if toggle && (enabled || path.as_ref().is_some_and(|p| !p.as_os_str().is_empty())) {
+            self.set_custom_vignette_selection(!enabled, path.clone());
+        } else {
+            self.chooser_purpose = ChooserPurpose::CustomVignette {
+                enable_on_select: toggle,
+            };
+            self.apply_file_chooser_start(start_chooser());
+        }
+    }
+
     fn admit_file_chooser(&mut self) -> bool {
         if self.quit_requested {
             return false;
@@ -2665,10 +3109,58 @@ impl GuiApp {
     }
 
     fn apply_file_chooser_outcome(&mut self, outcome: FileChooserOutcome) -> bool {
-        if std::mem::take(&mut self.choosing_lens_profile) {
+        let purpose = std::mem::take(&mut self.chooser_purpose);
+        if let ChooserPurpose::CustomVignette { enable_on_select } = purpose {
+            match outcome {
+                FileChooserOutcome::Selected(paths) if !self.quit_requested => {
+                    match paths.as_slice() {
+                        [path] if !path.as_os_str().is_empty() => {
+                            if self.set_custom_vignette_selection(
+                                enable_on_select || self.playlist.custom_vignette_enabled,
+                                Some(path.clone()),
+                            ) {
+                                self.set_status("Vignette file selected.");
+                            }
+                        }
+                        _ => self.set_status("Choose one vignette JSON file."),
+                    }
+                }
+                FileChooserOutcome::Failed(message) | FileChooserOutcome::Unavailable(message) => {
+                    self.set_status(message)
+                }
+                FileChooserOutcome::Cancelled => self.set_status("File chooser cancelled."),
+                _ => {}
+            }
+            return true;
+        }
+        if matches!(purpose, ChooserPurpose::PipeOutputFolder) {
             match outcome {
                 FileChooserOutcome::Selected(paths) if !self.quit_requested && paths.len() == 1 => {
-                    self.gyroflow.lens_profile = paths.into_iter().next();
+                    self.set_pipe_output_parent(Some(&paths[0]));
+                }
+                FileChooserOutcome::Unavailable(_) => self.set_status(
+                    "Directory chooser unavailable. Set the folder with pipe --output-location FOLDER.",
+                ),
+                FileChooserOutcome::Failed(message) => self.set_status(message),
+                FileChooserOutcome::Cancelled => self.set_status("Folder selection cancelled."),
+                _ => {}
+            }
+            return true;
+        }
+        if matches!(purpose, ChooserPurpose::LensProfile) {
+            match outcome {
+                FileChooserOutcome::Selected(paths) if !self.quit_requested && paths.len() == 1 => {
+                    match mcraw4vulkan::movie_export::gyroflow_project::selected_lens_profile(
+                        &paths[0],
+                    ) {
+                        Ok(path) => {
+                            self.playlist.gyroflow_lens_profile_path = Some(path);
+                            self.save_playlist_after_mutation();
+                        }
+                        Err(error) => {
+                            self.set_status(format!("Select a valid lens profile. {error}"))
+                        }
+                    }
                 }
                 FileChooserOutcome::Failed(message) | FileChooserOutcome::Unavailable(message) => {
                     self.set_status(message)
@@ -2838,10 +3330,108 @@ impl GuiApp {
             self.remove_all_playlist_entries();
             ui.ctx().request_repaint();
         }
-        ui.add_space(style::metrics(ui).space(12.0));
-        draw_divider(ui);
-        ui.add_space(style::metrics(ui).space(12.0));
-        draw_playlist_box(ui, playlist_height, &mut self.playlist);
+        let (toggle, clear) = ui
+            .horizontal(|ui| {
+                let widths = equal_three_button_widths(ui);
+                let toggle = draw_clickable_visual_button(
+                    ui,
+                    "Thumbnails",
+                    self.thumbnails.is_some(),
+                    widths[0],
+                )
+                .clicked();
+                let clear = draw_clickable_visual_button(ui, "Clear Thumb Cache", false, widths[1])
+                    .clicked();
+                draw_blank_button_cell(ui, widths[2]);
+                (toggle, clear)
+            })
+            .inner;
+        if toggle {
+            if self.thumbnails.is_some() {
+                self.thumbnails = None;
+            } else {
+                self.enable_thumbnails();
+            }
+            ui.ctx().request_repaint();
+        }
+        if clear {
+            self.clear_thumbnails();
+        }
+        ui.horizontal(|ui| self.draw_saved_playlist_row(ui));
+        draw_playlist_box(
+            ui,
+            playlist_height,
+            &mut self.playlist,
+            self.thumbnails.as_ref(),
+        );
+    }
+
+    fn draw_saved_playlist_row(&mut self, ui: &mut egui::Ui) {
+        let widths = equal_three_button_widths(ui);
+        let cell = vec2(widths[0], style::metrics(ui).font(ordinary_button_height()));
+        // egui treats ComboBox::width as a minimum. Constrain its layout to column one
+        // so even a long saved name elides before the two adjacent buttons.
+        let selector = ui
+            .allocate_ui_with_layout(cell, Layout::left_to_right(Align::Center), |ui| {
+                let spacing = ui.spacing();
+                let line_height = ui
+                    .text_style_height(&egui::TextStyle::Button)
+                    .round_to_pixels(ui.ctx().pixels_per_point());
+                let row_height = (line_height + 2.0 * spacing.button_padding.y)
+                    .max(spacing.interact_size.y)
+                    .round_ui();
+                let gap = spacing.item_spacing.y;
+                let menu_height = |count: usize| {
+                    let rows = count.min(6);
+                    rows as f32 * row_height + rows.saturating_sub(1) as f32 * gap
+                };
+                // egui remembers the popup area's last size. Give each viewport height
+                // its own area so opening a short list cannot constrain a later one.
+                let menu_key = |count| ("saved-playlist", menu_height(count).to_bits());
+                let count = self.saved_lists.len();
+                let selector = egui::ComboBox::from_id_salt(menu_key(count))
+                    .width(widths[0])
+                    .height(menu_height(count))
+                    .truncate()
+                    .selected_text(self.selected_list.as_deref().unwrap_or("Saved playlists"))
+                    .show_ui(ui, |ui| {
+                        let mut choice = None;
+                        for name in &self.saved_lists {
+                            let selected = self.selected_list.as_ref() == Some(name);
+                            if ui.selectable_label(selected, name).clicked() {
+                                choice = Some(name.clone());
+                            }
+                        }
+                        choice
+                    });
+                if selector.response.clicked() {
+                    self.refresh_saved_lists();
+                    let new_key = menu_key(self.saved_lists.len());
+                    if selector.inner.is_some() && new_key != menu_key(count) {
+                        // The click discovered a different number of saved files. Keep
+                        // the newly sized ComboBox open on the following frame.
+                        let id = ui.make_persistent_id(egui::Id::new(new_key));
+                        ui.memory_mut(|m| m.open_popup(id.with("popup")));
+                    }
+                    ui.ctx().request_repaint();
+                }
+                selector
+            })
+            .inner;
+        if let Some(Some(name)) = selector.inner {
+            self.restore_playlist(&name);
+        }
+        if draw_clickable_visual_button(ui, "Save Playlist", false, widths[1]).clicked() {
+            self.save_dialog = Some(SaveListDialog::default());
+        }
+        let remove = ui
+            .add_enabled_ui(self.selected_list.is_some(), |ui| {
+                draw_clickable_visual_button(ui, "Remove Playlist", false, widths[2])
+            })
+            .inner;
+        if remove.clicked() {
+            self.remove_selected_playlist();
+        }
     }
 
     fn draw_quick_preview_primary_section(&mut self, ui: &mut egui::Ui) {
@@ -2866,7 +3456,7 @@ impl GuiApp {
             ui.ctx().request_repaint();
         }
         if response.vignette_clicked {
-            self.settings.toggle_quick_preview_vignette();
+            self.toggle_quick_preview_vignette();
             ui.ctx().request_repaint();
         }
     }
@@ -2874,10 +3464,6 @@ impl GuiApp {
     fn draw_dng_primary_section(&mut self, ui: &mut egui::Ui) {
         draw_section_title(ui, "DNG");
         draw_body_line(ui, "Mount raw video as a full-quality virtual DNG folder");
-        draw_body_line(
-            ui,
-            "DNG vignette correction avoids the magenta shift of Quick Preview",
-        );
         ui.add_space(style::metrics(ui).space(8.0));
         let dng_actions_enabled = self.dng_action_controls_enabled();
         let response = draw_dng_primary_grid(
@@ -2913,10 +3499,18 @@ impl GuiApp {
     }
 
     fn draw_more_options_footer(&mut self, ui: &mut egui::Ui) {
-        if draw_full_width_selected_button(ui, "More Options", self.more_options_visible) {
-            self.toggle_more_options();
-            ui.ctx().request_repaint();
-        }
+        ui.horizontal(|ui| {
+            let pipe_width = equal_three_button_widths(ui)[0];
+            let pipe = ButtonCell::new("mcraw4vulkan Pipe", false, true).orange_emphasis();
+            if draw_button_cell(ui, pipe, pipe_width).clicked() {
+                self.open_pipe_pane();
+                ui.ctx().request_repaint();
+            }
+            if draw_full_width_selected_button(ui, "More Options", self.more_options_visible) {
+                self.toggle_more_options();
+                ui.ctx().request_repaint();
+            }
+        });
     }
 
     fn draw_more_options_column(
@@ -2924,60 +3518,109 @@ impl GuiApp {
         ui: &mut egui::Ui,
         row_layout: main_view::SharedControlsRowLayout,
     ) {
-        draw_controls_row(ui, row_layout.top_height, |ui| {
-            let response =
-                draw_more_options_top_settings(ui, &mut self.settings, self.optimizer.is_active());
-            self.handle_more_options_response(ui, response);
-        });
+        let body_height = row_layout.total_used_height - row_layout.footer_height - row_layout.gap;
+        draw_controls_row(ui, body_height, |ui| self.draw_more_options_sections(ui));
         draw_shared_row_gap(ui, row_layout.gap);
-        draw_padded_controls_row(
+    }
+
+    fn draw_more_options_sections(&mut self, ui: &mut egui::Ui) {
+        let response =
+            draw_more_options_top_settings(ui, &mut self.settings, self.optimizer.is_active());
+        self.handle_more_options_response(ui, response);
+        let gap = style::metrics(ui).item_gap() * 2.0;
+        draw_shared_row_gap(ui, gap);
+        draw_section_title(ui, "Custom Vignette Map");
+        draw_body_line(
             ui,
-            row_layout.quick_preview_height,
-            main_view::CONTROL_ROW_TOP_PADDING,
-            main_view::CONTROL_ROW_BOTTOM_PADDING,
-            |ui| {
-                let response = draw_quick_preview_options(ui, &mut self.settings);
-                self.handle_more_options_response(ui, response);
-            },
+            "When selected, this custom vignette map will apply to all files in the current Playlist",
         );
-        draw_shared_row_gap(ui, row_layout.gap);
-        if style::metrics(ui) == style::Density::Compact {
-            draw_controls_row(ui, row_layout.dng_height, |ui| {
-                let response =
-                    draw_optimizer_settings(ui, &mut self.settings, self.optimizer.is_active());
-                self.handle_more_options_response(ui, response);
-            });
-        } else {
-            draw_empty_controls_row(ui, row_layout.dng_height);
+        let enabled = self.pending_file_chooser.is_none() && !self.quit_requested;
+        let [toggle, choose] = ui
+            .horizontal(|ui| {
+                let [width, _] = equal_button_widths(ui);
+                let cells = [
+                    ("Custom Vignette", self.playlist.custom_vignette_enabled),
+                    ("Choose Vignette File", false),
+                ]
+                .map(|(label, selected)| {
+                    (selected, wrapped_button_label(ui, label, selected, width))
+                });
+                let height = cells
+                    .iter()
+                    .map(|(_, text)| text.size().y + 8.0)
+                    .fold(style::metrics(ui).font(ordinary_button_height()), f32::max);
+                cells.map(|(selected, text)| {
+                    draw_visual_button_with_layout(
+                        ui,
+                        selected,
+                        vec2(width, height),
+                        if enabled {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                        VisualButtonStrokeStyle::Normal,
+                        text,
+                    )
+                    .clicked()
+                })
+            })
+            .inner;
+        if toggle || choose {
+            self.change_custom_vignette(toggle, file_chooser::start_json_file_chooser);
         }
-        draw_shared_row_gap(ui, row_layout.gap);
-        draw_empty_controls_row(ui, row_layout.status_height);
-        draw_shared_row_gap(ui, row_layout.gap);
-        draw_padded_controls_row(
-            ui,
-            row_layout.footer_height,
-            main_view::FOOTER_ROW_TOP_PADDING,
-            main_view::FOOTER_BOTTOM_INSET,
-            |ui| {
-                let response = draw_pipe_example_footer(ui);
-                self.handle_more_options_response(ui, response);
-            },
-        );
+        if let Some(path) = self.playlist.custom_vignette_map.as_deref() {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            // Supply the full path as the only tooltip, even when the stem is elided.
+            let (pos, galley, response) = egui::Label::new(name.as_ref())
+                .truncate()
+                .selectable(true)
+                .layout_in_ui(ui);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), name.as_ref())
+            });
+            egui::text_selection::LabelSelectionState::label_text_selection(
+                ui,
+                &response,
+                pos,
+                galley,
+                ui.visuals().text_color(),
+                Stroke::NONE,
+            );
+            response.on_hover_text(path.to_string_lossy());
+        } else {
+            ui.label("");
+        }
+        draw_shared_row_gap(ui, gap);
+        let response = draw_quick_preview_options(ui, &mut self.settings);
+        self.handle_more_options_response(ui, response);
     }
 
     fn handle_more_options_response(&mut self, ui: &egui::Ui, response: MoreOptionsResponse) {
+        if response.appearance_changed {
+            style::set_appearance(ui.ctx(), self.settings.appearance().theme_preference());
+            ui.ctx().request_repaint();
+        }
+
         if let Some(message) = response.status {
             self.set_status(message);
         }
         if let Some(profile) = response.optimizer_profile_changed {
             self.handle_optimizer_profile_changed(profile);
         }
+        if response.appearance_changed || response.optimizer_profile_changed.is_some() {
+            let appearance = self.settings.appearance();
+            self.update_preferences(|preferences| {
+                if response.appearance_changed {
+                    preferences.appearance = appearance;
+                }
+                if let Some(profile) = response.optimizer_profile_changed {
+                    preferences.optimizer_profile = profile;
+                }
+            });
+        }
         if response.run_optimizer_clicked {
             self.request_optimizer_owner();
-            ui.ctx().request_repaint();
-        }
-        if response.pipe_example_clicked {
-            self.open_pipe_pane();
             ui.ctx().request_repaint();
         }
     }
@@ -3154,11 +3797,11 @@ fn draw_column_frame_with_insets<T>(
     add_contents: impl FnOnce(&mut egui::Ui, f32, ColumnFrameGeometry) -> T,
 ) -> (ColumnFrameGeometry, T) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    ui.painter().rect_filled(rect, 4, style::panel());
+    ui.painter().rect_filled(rect, 4, ui.visuals().window_fill);
     ui.painter().rect_stroke(
         rect,
         4,
-        Stroke::new(1.0, style::divider()),
+        Stroke::new(1.0_f32, ui.visuals().window_stroke.color),
         StrokeKind::Inside,
     );
 
@@ -3312,11 +3955,11 @@ fn draw_display_area(
         preview_rect.width(),
         preview_rect.height(),
     );
-    ui.painter().rect_filled(rect, 4, style::background());
+    ui.painter().rect_filled(rect, 4, ui.visuals().panel_fill);
     ui.painter().rect_stroke(
         rect,
         4,
-        Stroke::new(1.0, style::divider()),
+        Stroke::new(1.0_f32, ui.visuals().window_stroke.color),
         StrokeKind::Inside,
     );
     match owner {
@@ -3327,7 +3970,7 @@ fn draw_display_area(
         RightPaneOwner::Preview => (false, preview_rect),
         RightPaneOwner::PipeExample => {
             if pipe_body == PipeBody::About {
-                draw_pipe_about_panel(ui, rect);
+                draw_pipe_about_panel(ui, rect, pipe_example::current_command_target());
                 return (false, None);
             }
             if let Some(export) = movie_export {
@@ -3364,13 +4007,13 @@ fn draw_movie_export_panel(
     body_ui.set_width(content_rect.width());
     body_ui.set_height(content_rect.height());
     let snapshot = export.snapshot();
-    egui::ScrollArea::both()
+    egui::ScrollArea::new([!export.is_project(), true])
         .id_salt("pipe-export-scroll")
         .auto_shrink([false, false])
         .max_height(content_rect.height())
-        .show(&mut body_ui, |ui| {
-            let gray = style::body_text();
-            let white = style::header_text();
+        .show_viewport(&mut body_ui, |ui, viewport| {
+            let gray = ui.visuals().text_color();
+            let white = ui.visuals().strong_text_color();
             let blue = style::bright_blue();
             if !snapshot.destination.as_os_str().is_empty() {
                 draw_export_line(
@@ -3428,6 +4071,25 @@ fn draw_movie_export_panel(
             }
             ui.add_space(style::metrics(ui).space(12.0));
             for row in snapshot.rows.iter().filter(|row| row.visible()) {
+                if let Some(project) = &row.project {
+                    let name = row.source.file_name().unwrap_or_default().to_string_lossy();
+                    if let Some(outcome) = row.outcome {
+                        // A long destination can widen the scroll contents beyond the pane.
+                        ui.scope(|ui| {
+                            ui.set_width(viewport.width());
+                            ui.label(RichText::new(name.as_ref()).color(white))
+                                .on_hover_text(row.source.display().to_string());
+                            ui.add(egui::Label::new(project.summary(outcome)).wrap())
+                                .on_hover_text(&row.reason);
+                            if let Some(warning) = project.warning(&row.source) {
+                                ui.add(egui::Label::new(warning).wrap());
+                            }
+                        });
+                    } else {
+                        ui.label(format!("{name}  {}", row.rate_text())).on_hover_text(&row.reason);
+                    }
+                    continue;
+                }
                 let status = row
                     .outcome
                     .filter(|outcome| *outcome != mcraw4vulkan::movie_export::Outcome::Succeeded)
@@ -3442,9 +4104,6 @@ fn draw_movie_export_panel(
                         (&status, gray),
                     ],
                 );
-                if export.is_project() && !row.reason.is_empty() {
-                    draw_export_line(ui, &[(&row.reason, gray)]);
-                }
                 if !row.reason.is_empty() || row.duplicate_selections > 0 {
                     response.on_hover_ui(|ui| {
                         if !row.reason.is_empty() {
@@ -3514,7 +4173,7 @@ fn draw_idle_display_area(ui: &mut egui::Ui, rect: Rect) {
         Align2::CENTER_CENTER,
         "No clip playing",
         FontId::proportional(style::metrics(ui).font(style::STATUS_FONT_SIZE)),
-        style::muted_text(),
+        style::muted_text(ui.visuals()),
     );
 }
 
@@ -3532,14 +4191,14 @@ fn draw_optimizer_panel(ui: &mut egui::Ui, rect: Rect, optimizer: &GuiOptimizer)
     child_ui.label(
         RichText::new("mcraw4vulkan Optimizer")
             .size(style::metrics(ui).font(style::STATUS_FONT_SIZE))
-            .color(style::header_text()),
+            .color(ui.visuals().strong_text_color()),
     );
     child_ui.add_space(style::metrics(ui).space(8.0));
     child_ui.add(
         egui::Label::new(
             RichText::new(OPTIMIZER_PANEL_BODY)
                 .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-                .color(style::body_text()),
+                .color(ui.visuals().text_color()),
         )
         .wrap(),
     );
@@ -3552,7 +4211,7 @@ fn draw_optimizer_panel(ui: &mut egui::Ui, rect: Rect, optimizer: &GuiOptimizer)
             egui::Label::new(
                 RichText::new(result.message())
                     .size(style::metrics(ui).font(style::STATUS_FONT_SIZE))
-                    .color(style::header_text()),
+                    .color(ui.visuals().strong_text_color()),
             )
             .wrap(),
         );
@@ -3584,7 +4243,7 @@ fn draw_optimizer_panel(ui: &mut egui::Ui, rect: Rect, optimizer: &GuiOptimizer)
                         egui::Label::new(
                             RichText::new(optimizer.output())
                                 .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-                                .color(style::body_text()),
+                                .color(ui.visuals().text_color()),
                         )
                         .selectable(true)
                         .wrap(),
@@ -3597,7 +4256,8 @@ fn draw_optimizer_panel(ui: &mut egui::Ui, rect: Rect, optimizer: &GuiOptimizer)
 fn draw_progress_bar(ui: &mut egui::Ui, width: f32, progress: f32) {
     let width = width.max(48.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
-    ui.painter().rect_filled(rect, 4, style::button_dark());
+    ui.painter()
+        .rect_filled(rect, 4, ui.visuals().widgets.inactive.weak_bg_fill);
     let fill_width = rect.width() * progress.clamp(0.0, 1.0);
     if fill_width > 0.0 {
         let fill = Rect::from_min_size(rect.min, vec2(fill_width, rect.height()));
@@ -3606,14 +4266,14 @@ fn draw_progress_bar(ui: &mut egui::Ui, width: f32, progress: f32) {
     ui.painter().rect_stroke(
         rect,
         4,
-        Stroke::new(1.0, style::divider()),
+        Stroke::new(1.0_f32, ui.visuals().window_stroke.color),
         StrokeKind::Inside,
     );
 }
 
 const OPTIMIZER_PANEL_BODY: &str = "The optimizer compares the Default and Offset payload profiles for this system using Display / Quick Preview and PIPE throughput.\n\nTo run the optimizer, select a typical file from the playlist that is at least 600 frames. Resolution and storage location affect the measurements.";
 
-fn draw_pipe_about_panel(ui: &mut egui::Ui, rect: Rect) {
+fn draw_pipe_about_panel(ui: &mut egui::Ui, rect: Rect, target: pipe_example::CommandTarget) {
     let content_rect = inset_rect(rect, style::metrics(ui).body_inset());
     let mut body_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -3634,10 +4294,23 @@ fn draw_pipe_about_panel(ui: &mut egui::Ui, rect: Rect) {
             ui.add_space(style::metrics(ui).space(16.0));
             ui.add(egui::Label::new(RichText::new(
                 "mcraw4vulkan Pipe decodes a MotionCam RAW file and converts it to a 12 bit YUV 444 video bytestream with BT2020 color gamut and the AppleLog transfer function"
-            ).size(style::metrics(ui).font(style::LINE_FONT_SIZE)).color(style::header_text())).selectable(true).wrap());
+            ).size(style::metrics(ui).font(style::LINE_FONT_SIZE)).color(ui.visuals().strong_text_color())).selectable(true).wrap());
             ui.add(egui::Label::new(RichText::new(
                 "FFmpeg must be already installed on your computer for this function to work"
-            ).size(style::metrics(ui).font(style::LINE_FONT_SIZE)).color(style::body_text())).selectable(true).wrap());
+            ).size(style::metrics(ui).font(style::LINE_FONT_SIZE)).color(ui.visuals().text_color())).selectable(true).wrap());
+            if let Some(root) = gyroflow_project::fixed_output_root(target) {
+                let message = match root {
+                    Ok(root) => format!(
+                        "Due to macOS sandboxing, gyroflow_projects can only be written to {}. ProRes exports can be written to other locations.",
+                        gyroflow_project::directory(&root).display()
+                    ),
+                    Err(error) => format!("Could not resolve the Gyroflow project destination: {error:#}"),
+                };
+                ui.add(egui::Label::new(RichText::new(message)
+                    .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
+                    .color(ui.visuals().text_color())).selectable(true).wrap());
+            }
+            ui.label("Select a lens profile above. If its geometry cannot be used for a clip, mcraw4vulkan looks for a matching profile in the same folder.");
             for (label, remainder) in [
                 ("Export Movie", " - Quickly export a file from the playlist to a ProRes 4444 movie file"),
                 ("Export All 4444", " - Quickly export all of the files in the playlist to ProRes 4444 movie files"),
@@ -3645,11 +4318,11 @@ fn draw_pipe_about_panel(ui: &mut egui::Ui, rect: Rect) {
                 ("Export Proxies", " - Export the entire playlist as full-resolution ProRes Proxy movies"),
                 ("Pipe Example", " - See how to use the mcraw4vulkan pipe video bytestream with the command line to customize the export into any format"),
                 ("Gyroflow Movie", " - Creates a .gyroflow project for the highlighted recording for the editor’s OFX plugin"),
-                ("Gyroflow All Movies", " - Uses every playlist recording, even across directories. Each needs its own same-stem GCSV beside it. Select lens calibration JSON above; temporary analysis media is removed automatically"),
+                ("Gyroflow All Movies", " - Uses every playlist recording, even across directories. Motion is discovered in the original or an exact sibling GCSV. Select lens calibration JSON above; temporary analysis media is removed automatically"),
             ] {
                 ui.add_space(style::metrics(ui).space(16.0));
                 let mut job = egui::text::LayoutJob::default();
-                for (text, color) in [(label, style::header_text()), (remainder, style::body_text())] {
+                for (text, color) in [(label, ui.visuals().strong_text_color()), (remainder, ui.visuals().text_color())] {
                     job.append(text, 0.0, egui::TextFormat {
                         font_id: FontId::proportional(style::metrics(ui).font(style::LINE_FONT_SIZE)),
                         color,
@@ -3669,7 +4342,7 @@ fn draw_pipe_example_panel(ui: &mut egui::Ui, rect: Rect, panel: &PipeExamplePan
                 Align2::CENTER_CENTER,
                 message,
                 FontId::proportional(style::metrics(ui).font(style::STATUS_FONT_SIZE)),
-                style::muted_text(),
+                style::muted_text(ui.visuals()),
             );
             false
         }
@@ -3715,7 +4388,7 @@ fn draw_pipe_example_text_panel(
                     egui::Label::new(
                         RichText::new(error)
                             .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-                            .color(style::header_text()),
+                            .color(ui.visuals().strong_text_color()),
                     )
                     .wrap(),
                 );
@@ -3743,7 +4416,7 @@ fn draw_pipe_example_text_panel(
                     .button(
                         RichText::new("Copy command")
                             .size(style::metrics(ui).font(style::BUTTON_FONT_SIZE))
-                            .color(style::header_text()),
+                            .color(ui.visuals().strong_text_color()),
                     )
                     .clicked()
                 {
@@ -3763,7 +4436,7 @@ fn draw_pipe_example_paragraph(ui: &mut egui::Ui, text: &str) {
         egui::Label::new(
             RichText::new(text)
                 .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-                .color(style::body_text()),
+                .color(ui.visuals().text_color()),
         )
         .wrap(),
     );
@@ -3774,7 +4447,7 @@ fn draw_pipe_example_command_text(ui: &mut egui::Ui, command: &str) {
         egui::Label::new(
             RichText::new(command)
                 .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-                .color(style::header_text()),
+                .color(ui.visuals().strong_text_color()),
         )
         .selectable(true)
         .wrap(),
@@ -3784,6 +4457,7 @@ fn draw_pipe_example_command_text(ui: &mut egui::Ui, command: &str) {
 fn pipe_example_simple_command_layout_at_size(
     command: &str,
     font_size: f32,
+    text_color: egui::Color32,
 ) -> egui::text::LayoutJob {
     let mut layout = egui::text::LayoutJob::default();
     let font_id = FontId::proportional(font_size);
@@ -3807,7 +4481,7 @@ fn pipe_example_simple_command_layout_at_size(
         0.0,
         egui::TextFormat {
             font_id,
-            color: style::header_text(),
+            color: text_color,
             ..Default::default()
         },
     );
@@ -3819,6 +4493,7 @@ fn draw_pipe_example_simple_command(ui: &mut egui::Ui, command: &str) {
         egui::Label::new(pipe_example_simple_command_layout_at_size(
             command,
             style::metrics(ui).font(style::LINE_FONT_SIZE),
+            ui.visuals().strong_text_color(),
         ))
         .selectable(true)
         .wrap(),
@@ -3983,7 +4658,7 @@ fn draw_footer_status_row(ui: &mut egui::Ui, label: &str) {
     child_ui.label(
         RichText::new(label)
             .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-            .color(style::body_text()),
+            .color(ui.visuals().text_color()),
     );
 }
 
@@ -4060,7 +4735,7 @@ fn fitted_transport_geometry(
         .layout_no_wrap(
             frame_label.to_owned(),
             FontId::proportional(style::metrics(ui).font(style::LINE_FONT_SIZE)),
-            style::body_text(),
+            ui.visuals().text_color(),
         )
         .size()
         .x
@@ -4079,7 +4754,7 @@ fn fitted_transport_geometry(
                 .layout_no_wrap(
                     label.to_owned(),
                     FontId::proportional(style::metrics(ui).font(style::BUTTON_FONT_SIZE)),
-                    style::body_text(),
+                    ui.visuals().text_color(),
                 )
                 .size()
                 .x
@@ -4223,7 +4898,7 @@ fn draw_transport_frame_label(ui: &mut egui::Ui, rect: Rect, frame_label: &str) 
     let _response = child_ui.label(
         RichText::new(frame_label)
             .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-            .color(style::body_text()),
+            .color(ui.visuals().text_color()),
     );
 }
 
@@ -4302,10 +4977,10 @@ fn scrubber_seek_index_from_value(value: f64, frame_count: usize) -> Option<usiz
 
 #[derive(Default)]
 struct MoreOptionsResponse {
+    appearance_changed: bool,
     status: Option<&'static str>,
     run_optimizer_clicked: bool,
     optimizer_profile_changed: Option<OptimizerProfile>,
-    pipe_example_clicked: bool,
 }
 
 fn draw_more_options_top_settings(
@@ -4313,8 +4988,31 @@ fn draw_more_options_top_settings(
     settings: &mut GuiSettings,
     optimizer_active: bool,
 ) -> MoreOptionsResponse {
-    let mut response = MoreOptionsResponse::default();
-
+    draw_section_title(ui, "Appearance Settings");
+    ui.add_space(style::metrics(ui).space(8.0));
+    let matching = settings.match_desktop;
+    let appearance_before = settings.appearance();
+    let manual_label = match settings.manual_theme {
+        egui::Theme::Dark => "Dark",
+        egui::Theme::Light => "Light",
+    };
+    draw_option_pair(
+        ui,
+        VisualOption::new("Match Desktop", matching, true),
+        VisualOption::new(manual_label, !matching, false),
+        |match_clicked| {
+            if match_clicked {
+                settings.match_desktop = !matching;
+            } else if matching {
+                settings.match_desktop = false;
+            } else {
+                settings.manual_theme = match settings.manual_theme {
+                    egui::Theme::Dark => egui::Theme::Light,
+                    egui::Theme::Light => egui::Theme::Dark,
+                };
+            }
+        },
+    );
     draw_section_title(ui, "Decoding Settings");
     ui.add_space(style::metrics(ui).space(8.0));
     let decode_mode = settings.decode_mode();
@@ -4333,9 +5031,8 @@ fn draw_more_options_top_settings(
         |selected| settings.select_decode_mode(selected),
     );
 
-    if style::metrics(ui) == style::Density::Normal {
-        response = draw_optimizer_settings(ui, settings, optimizer_active);
-    }
+    let mut response = draw_optimizer_settings(ui, settings, optimizer_active);
+    response.appearance_changed = appearance_before != settings.appearance();
 
     response
 }
@@ -4355,8 +5052,11 @@ fn draw_optimizer_settings(
     ui.add_space(style::metrics(ui).space(8.0));
     if draw_single_option_row(
         ui,
-        "Run optimizer now",
-        run_optimizer_button_selected(optimizer_active),
+        ButtonCell::new(
+            "Run optimizer now",
+            run_optimizer_button_selected(optimizer_active),
+            true,
+        ),
     ) {
         response.run_optimizer_clicked = true;
     }
@@ -4409,29 +5109,31 @@ fn draw_quick_preview_options(
         |selected| settings.select_quick_preview_timing(selected),
     );
     ui.add_space(style::metrics(ui).space(6.0));
-    if draw_single_option_row(ui, "FPS overlay", settings.quick_preview_fps_overlay) {
+    if draw_single_option_row(
+        ui,
+        ButtonCell::new("FPS overlay", settings.quick_preview_fps_overlay, true),
+    ) {
         settings.toggle_quick_preview_fps_overlay();
     }
 
     response
 }
 
-fn draw_pipe_example_footer(ui: &mut egui::Ui) -> MoreOptionsResponse {
-    let mut response = MoreOptionsResponse::default();
-    if draw_single_option_row(ui, "mcraw4vulkan PIPE", false) {
-        response.pipe_example_clicked = true;
-    }
-    response
-}
-
-fn draw_playlist_box(ui: &mut egui::Ui, height: f32, playlist: &mut Playlist) {
+fn draw_playlist_box(
+    ui: &mut egui::Ui,
+    height: f32,
+    playlist: &mut Playlist,
+    thumbnails: Option<&PlaylistThumbnails>,
+) {
+    let last_column = ui.available_rect_before_wrap().left()
+        + 2.0 * (equal_three_button_widths(ui)[0] + ui.spacing().item_spacing.x);
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), height.max(0.0)), Sense::hover());
-    ui.painter().rect_filled(rect, 4, style::background());
+    ui.painter().rect_filled(rect, 4, ui.visuals().panel_fill);
     ui.painter().rect_stroke(
         rect,
         4,
-        Stroke::new(1.0, style::divider()),
+        Stroke::new(1.0_f32, ui.visuals().window_stroke.color),
         StrokeKind::Inside,
     );
 
@@ -4456,18 +5158,25 @@ fn draw_playlist_box(ui: &mut egui::Ui, height: f32, playlist: &mut Playlist) {
                 ui.label(
                     RichText::new("No files in playlist.")
                         .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-                        .color(style::muted_text()),
+                        .color(style::muted_text(ui.visuals())),
                 );
             } else {
                 let mut clicked_index = None;
                 for (index, entry) in playlist.entries().iter().enumerate() {
                     let selected = playlist.selected_index() == Some(index);
+                    let stem = thumbnails
+                        .and_then(|_| entry.source_path.file_stem())
+                        .map(|s| s.to_string_lossy());
                     let response = draw_playlist_entry_row(
                         ui,
-                        &entry.display_name,
+                        stem.as_deref().unwrap_or(&entry.display_name),
                         selected,
                         entry.visual_state(),
+                        thumbnails.map(|t| (last_column, t.texture(&entry.source_path))),
                     );
+                    if let Some(error) = thumbnails.and_then(|t| t.error(&entry.source_path)) {
+                        response.clone().on_hover_text(error);
+                    }
                     if response.clicked() {
                         clicked_index = Some(index);
                     }
@@ -4487,7 +5196,7 @@ fn draw_section_title(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text)
             .size(style::metrics(ui).font(style::STATUS_FONT_SIZE))
-            .color(style::header_text()),
+            .color(ui.visuals().strong_text_color()),
     );
 }
 
@@ -4496,7 +5205,7 @@ fn draw_body_line(ui: &mut egui::Ui, text: &str) {
         egui::Label::new(
             RichText::new(text)
                 .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-                .color(style::body_text()),
+                .color(ui.visuals().text_color()),
         )
         .wrap(),
     );
@@ -4537,10 +5246,10 @@ fn draw_option_pair<T: Copy>(
     });
 }
 
-fn draw_single_option_row(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+fn draw_single_option_row(ui: &mut egui::Ui, cell: ButtonCell<'_>) -> bool {
     ui.horizontal(|ui| {
         let [button_width, empty_width] = equal_button_widths(ui);
-        let response = draw_clickable_visual_button(ui, label, selected, button_width);
+        let response = draw_button_cell(ui, cell, button_width);
         ui.add_space(empty_width);
         if response.clicked() {
             ui.ctx().request_repaint();
@@ -4618,9 +5327,9 @@ fn draw_playlist_action_row(
     let responses = draw_three_button_row(
         ui,
         [
-            ButtonCell::new("Add files", false, add_files_enabled),
-            ButtonCell::new("Remove file", false, remove_file_enabled),
-            ButtonCell::new("Remove all", false, remove_all_enabled),
+            ButtonCell::new("Add Files", false, add_files_enabled),
+            ButtonCell::new("Remove File", false, remove_file_enabled),
+            ButtonCell::new("Remove All", false, remove_all_enabled),
         ],
     );
 
@@ -4800,12 +5509,7 @@ fn draw_three_button_row(ui: &mut egui::Ui, cells: [ButtonCell<'_>; 3]) -> [bool
         let widths = equal_three_button_widths(ui);
         let mut clicked = [false; 3];
         for (index, cell) in cells.into_iter().enumerate() {
-            let sense = if cell.enabled {
-                Sense::click()
-            } else {
-                Sense::hover()
-            };
-            clicked[index] = draw_button_cell_with_sense(ui, cell, widths[index], sense).clicked();
+            clicked[index] = draw_button_cell(ui, cell, widths[index]).clicked();
         }
         clicked
     })
@@ -4839,12 +5543,12 @@ fn draw_clickable_visual_button(
     draw_visual_button_with_sense(ui, label, selected, width, Sense::click())
 }
 
-fn draw_button_cell_with_sense(
-    ui: &mut egui::Ui,
-    cell: ButtonCell<'_>,
-    width: f32,
-    sense: Sense,
-) -> egui::Response {
+fn draw_button_cell(ui: &mut egui::Ui, cell: ButtonCell<'_>, width: f32) -> egui::Response {
+    let sense = if cell.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     match cell.stroke_style {
         VisualButtonStrokeStyle::Normal => {
             draw_visual_button_with_sense(ui, cell.label, cell.selected, width, sense)
@@ -4863,14 +5567,7 @@ fn gyroflow_button(
     width: f32,
     height: f32,
 ) -> egui::Response {
-    let mut job = egui::text::LayoutJob::simple(
-        label.to_owned(),
-        FontId::proportional(style::metrics(ui).font(style::BUTTON_FONT_SIZE)),
-        visual_button_paint(selected, VisualButtonStrokeStyle::Normal).text_color,
-        (width - 8.0).max(0.0),
-    );
-    job.halign = Align::Center;
-    let galley = ui.painter().layout_job(job);
+    let galley = wrapped_button_label(ui, label, selected, width);
     draw_visual_button_with_layout(
         ui,
         selected,
@@ -4883,6 +5580,22 @@ fn gyroflow_button(
         VisualButtonStrokeStyle::Normal,
         galley,
     )
+}
+
+fn wrapped_button_label(
+    ui: &egui::Ui,
+    label: &str,
+    selected: bool,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        label.to_owned(),
+        FontId::proportional(style::metrics(ui).font(style::BUTTON_FONT_SIZE)),
+        visual_button_paint(ui.visuals(), selected, VisualButtonStrokeStyle::Normal).text_color,
+        (width - 8.0).max(0.0),
+    );
+    job.halign = Align::Center;
+    ui.painter().layout_job(job)
 }
 
 fn draw_visual_button_with_sense(
@@ -4932,7 +5645,7 @@ fn draw_visual_button_with_stroke_style(
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         FontId::proportional(style::metrics(ui).font(style::BUTTON_FONT_SIZE)),
-        visual_button_paint(selected, stroke_style).text_color,
+        visual_button_paint(ui.visuals(), selected, stroke_style).text_color,
     );
     draw_visual_button_with_layout(
         ui,
@@ -4953,40 +5666,52 @@ fn draw_visual_button_with_layout(
     galley: std::sync::Arc<egui::Galley>,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, sense);
-    let paint = visual_button_paint(selected, stroke_style);
+    let paint = visual_button_paint(ui.visuals(), selected, stroke_style);
     ui.painter().rect_filled(rect, 3, paint.fill);
     ui.painter()
         .rect_stroke(rect, 3, paint.stroke, StrokeKind::Inside);
+    if !ui.visuals().dark_mode && (response.hovered() || response.has_focus()) {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            2,
+            Stroke::new(1.0_f32, paint.text_color),
+            StrokeKind::Inside,
+        );
+    }
     let position = rect.center() - galley.rect.center().to_vec2();
     ui.painter().galley(position, galley, paint.text_color);
     response
 }
 
-fn visual_button_paint(selected: bool, stroke_style: VisualButtonStrokeStyle) -> VisualButtonPaint {
+fn visual_button_paint(
+    visuals: &egui::Visuals,
+    selected: bool,
+    stroke_style: VisualButtonStrokeStyle,
+) -> VisualButtonPaint {
     let fill = if selected {
         style::bright_blue()
     } else {
-        style::button_dark()
+        visuals.widgets.inactive.weak_bg_fill
     };
     let text_color = if selected {
-        style::header_text()
+        visuals.strong_text_color()
     } else {
-        style::body_text()
+        visuals.text_color()
     };
     let normal_stroke_color = if selected {
         style::bright_blue()
     } else {
-        style::divider()
+        visuals.window_stroke.color
     };
-    let stroke_color = match stroke_style {
-        VisualButtonStrokeStyle::Normal => normal_stroke_color,
-        VisualButtonStrokeStyle::OrangeEmphasis => style::orange_emphasis(),
+    let stroke = match stroke_style {
+        VisualButtonStrokeStyle::Normal => Stroke::new(1.0_f32, normal_stroke_color),
+        VisualButtonStrokeStyle::OrangeEmphasis => style::orange_emphasis_stroke(),
     };
 
     VisualButtonPaint {
         fill,
         text_color,
-        stroke: Stroke::new(1.0, stroke_color),
+        stroke,
     }
 }
 
@@ -5062,19 +5787,17 @@ fn draw_controls_row_contents(
     add_contents(&mut child_ui);
 }
 
-fn draw_empty_controls_row(ui: &mut egui::Ui, height: f32) {
-    let _ = ui.allocate_exact_size(vec2(ui.available_width(), height.max(0.0)), Sense::hover());
-}
-
 fn draw_shared_row_gap(ui: &mut egui::Ui, gap: f32) {
     let implicit_spacing = ui.spacing().item_spacing.y.max(0.0);
-    let gap_height = (gap - implicit_spacing * 2.0).max(0.0);
-    let divider_top_padding = (style::metrics(ui).space(12.0) - implicit_spacing).max(0.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), gap_height), Sense::hover());
+    // Row allocation already advanced by item_spacing. Use exactly the chosen
+    // gap, including on short windows where there is room for only a divider.
+    ui.add_space(gap - implicit_spacing);
+    let y = ui.cursor().top() - gap * 0.5;
+    let rect = ui.available_rect_before_wrap();
     ui.painter().hline(
-        rect.left()..=rect.right(),
-        rect.top() + divider_top_padding,
-        Stroke::new(1.0, style::divider()),
+        rect.x_range(),
+        y,
+        Stroke::new(1.0_f32, ui.visuals().window_stroke.color),
     );
 }
 
@@ -5107,21 +5830,31 @@ fn draw_playlist_entry_row(
     display_name: &str,
     selected: bool,
     visual_state: main_view::PlaylistEntryVisualState,
+    thumbnail: Option<(f32, Option<&TextureHandle>)>,
 ) -> egui::Response {
-    let height = style::metrics(ui).font(32.0);
+    let compact = style::metrics(ui).font(32.0).round_ui();
+    let gap = ui.spacing().item_spacing.y + style::metrics(ui).space(4.0).round_ui();
+    let height = if thumbnail.is_some() {
+        3.0 * (compact + gap) - gap
+    } else {
+        compact
+    };
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
     let fill = if selected {
         style::bright_blue()
     } else if response.hovered() {
-        style::button_dark()
+        ui.visuals().widgets.inactive.weak_bg_fill
     } else {
-        style::background()
+        ui.visuals().panel_fill
     };
     let text_color = if selected {
-        style::header_text()
+        ui.visuals().strong_text_color()
     } else {
-        playlist_text_color(main_view::playlist_entry_text_tone(visual_state))
+        playlist_text_color(
+            ui.visuals(),
+            main_view::playlist_entry_text_tone(visual_state),
+        )
     };
 
     ui.painter().rect_filled(rect, 3, fill);
@@ -5129,25 +5862,46 @@ fn draw_playlist_entry_row(
         ui.painter().rect_stroke(
             rect,
             3,
-            Stroke::new(1.0, style::divider()),
+            Stroke::new(1.0_f32, ui.visuals().window_stroke.color),
             StrokeKind::Inside,
         );
     }
-    ui.painter().text(
-        rect.left_center() + vec2(8.0, 0.0),
-        Align2::LEFT_CENTER,
-        display_name,
-        FontId::proportional(style::metrics(ui).font(style::LINE_FONT_SIZE)),
-        text_color,
-    );
+    let font = FontId::proportional(style::metrics(ui).font(style::LINE_FONT_SIZE));
+    let origin = rect.left_center() + vec2(8.0, 0.0);
+    if let Some((column, texture)) = thumbnail {
+        let end = (column - ui.spacing().item_spacing.x).max(origin.x);
+        let text_box = Rect::from_min_max(pos2(origin.x, rect.top()), pos2(end, rect.bottom()));
+        let painter = ui
+            .painter()
+            .with_clip_rect(text_box.intersect(ui.clip_rect()));
+        let galley = painter.layout(display_name.to_owned(), font, text_color, text_box.width());
+        let top = (origin.y - galley.size().y / 2.0).max(rect.top());
+        painter.galley(pos2(origin.x, top), galley, text_color);
+        if let Some(texture) = texture {
+            let cell = Rect::from_min_max(pos2(column.min(rect.right()), rect.top()), rect.max);
+            let fit = (cell.width() / 320.0).min(cell.height() / 180.0);
+            ui.painter().image(
+                texture.id(),
+                Rect::from_center_size(cell.center(), vec2(320.0, 180.0) * fit),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+    } else {
+        ui.painter()
+            .text(origin, Align2::LEFT_CENTER, display_name, font, text_color);
+    }
 
     response
 }
 
-fn playlist_text_color(tone: main_view::PlaylistEntryTextTone) -> egui::Color32 {
+fn playlist_text_color(
+    visuals: &egui::Visuals,
+    tone: main_view::PlaylistEntryTextTone,
+) -> egui::Color32 {
     match tone {
-        main_view::PlaylistEntryTextTone::Gray => style::muted_text(),
-        main_view::PlaylistEntryTextTone::White => style::header_text(),
+        main_view::PlaylistEntryTextTone::Gray => style::muted_text(visuals),
+        main_view::PlaylistEntryTextTone::White => visuals.strong_text_color(),
         main_view::PlaylistEntryTextTone::BrightBlue => style::bright_blue(),
     }
 }
@@ -5158,7 +5912,7 @@ fn transport_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
         egui::Button::new(
             RichText::new(label)
                 .size(style::metrics(ui).font(style::BUTTON_FONT_SIZE))
-                .color(style::body_text()),
+                .color(ui.visuals().text_color()),
         )
         .min_size(vec2(
             transport_button_width().min(ui.available_width()).max(0.0),
@@ -5169,6 +5923,7 @@ fn transport_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
 }
 
 struct EguiInputState {
+    desktop_theme: Option<egui::Theme>,
     start: Instant,
     events: Vec<EguiEvent>,
     modifiers: Modifiers,
@@ -5185,6 +5940,7 @@ struct EguiInputState {
 impl EguiInputState {
     fn new(start: Instant) -> Self {
         Self {
+            desktop_theme: None,
             start,
             events: Vec::new(),
             modifiers: Modifiers::NONE,
@@ -5364,7 +6120,7 @@ impl EguiInputState {
             modifiers: self.modifiers,
             events,
             focused: self.focused,
-            system_theme: Some(egui::Theme::Dark),
+            system_theme: self.desktop_theme,
             ..RawInput::default()
         };
         input.viewports.insert(ViewportId::ROOT, viewport);
@@ -5486,6 +6242,7 @@ fn render_splash_frame(
             &[],
             &paint_jobs,
             &screen_descriptor,
+            context.style().visuals.panel_fill,
         );
         if app.preview_frame_work_allowed_for_frame() && app.preview.needs_frame_work() {
             preview_frame_work_ran = true;
@@ -5586,6 +6343,7 @@ fn deferred_surface_poll_delay(app: &GuiApp) -> Duration {
         || app.movie_export.needs_poll()
         || app.pending_file_chooser.is_some()
         || app.pending_pipe_example.is_some()
+        || app.thumbnails.is_some()
     {
         FILE_CHOOSER_POLL_INTERVAL
     } else if app.dng_processes.has_active_work() {
@@ -5659,6 +6417,7 @@ fn render_egui_frame(
     texture_updates: &[(egui::TextureId, egui::epaint::ImageDelta)],
     paint_jobs: &[egui::ClippedPrimitive],
     screen_descriptor: &ScreenDescriptor,
+    background: egui::Color32,
 ) {
     for (texture_id, image_delta) in texture_updates {
         renderer.update_texture(frame.device, frame.queue, *texture_id, image_delta);
@@ -5683,7 +6442,7 @@ fn render_egui_frame(
                 view: frame.view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear_color()),
+                    load: wgpu::LoadOp::Clear(clear_color(background)),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -5736,8 +6495,8 @@ fn pixels_per_point(size: WindowSize) -> f32 {
     size.scale_factor() as f32
 }
 
-fn clear_color() -> wgpu::Color {
-    let [red, green, blue] = style::BACKGROUND_RGB;
+fn clear_color(background: egui::Color32) -> wgpu::Color {
+    let [red, green, blue, _] = background.to_array();
     wgpu::Color {
         r: f64::from(red) / 255.0,
         g: f64::from(green) / 255.0,
@@ -5752,7 +6511,7 @@ fn draw_divider(ui: &mut egui::Ui) {
     ui.painter().hline(
         rect.left()..=rect.right(),
         y,
-        Stroke::new(1.0, style::divider()),
+        Stroke::new(1.0_f32, ui.visuals().window_stroke.color),
     );
     ui.add_space(style::metrics(ui).space(1.0));
 }
@@ -5779,6 +6538,13 @@ fn handle_event(
     app: &mut GuiApp,
     scheduler: &mut LazyRepaintState,
 ) -> Result<bool, GuiError> {
+    if let Some(change) = event.as_user_event_type::<crate::desktop_appearance::Change>() {
+        if app.settings.match_desktop && input.desktop_theme != change.0 {
+            scheduler.mark_dirty();
+        }
+        input.desktop_theme = change.0;
+        return Ok(false);
+    }
     let window_id = surface.window_id();
     if event_targets_window(&event, window_id) {
         app.defer_preview_advance();
@@ -5804,7 +6570,7 @@ fn handle_event(
             win_event,
             ..
         } if event_window_id == window_id => {
-            let result = handle_window_event(win_event, surface, input, scheduler);
+            let result = handle_window_event(win_event, surface, input, app, scheduler);
             return result;
         }
         Event::KeyDown {
@@ -5815,15 +6581,15 @@ fn handle_event(
             ..
         } if event_window_id == window_id => {
             input.set_modifiers(keymod);
-            if keycode == Some(Keycode::Escape) {
+            if keycode == Some(Keycode::Escape) && app.save_dialog.is_none() {
                 scheduler.mark_dirty();
                 return Ok(app.request_close());
             }
-            if app.handle_optimizer_answer_key(keycode, repeat) {
+            if app.save_dialog.is_none() && app.handle_optimizer_answer_key(keycode, repeat) {
                 scheduler.mark_sdl_event();
                 return Ok(false);
             }
-            if preview_fullscreen_toggle_key(keycode, repeat) {
+            if app.save_dialog.is_none() && preview_fullscreen_toggle_key(keycode, repeat) {
                 if app.toggle_preview_fullscreen(surface)? {
                     scheduler.mark_resize();
                 }
@@ -5866,7 +6632,7 @@ fn handle_event(
             input.push_event(EguiEvent::Text(text));
             scheduler.mark_sdl_event();
         }
-        event @ (Event::MouseMotion {
+        ref event @ (Event::MouseMotion {
             window_id: event_window_id,
             ..
         }
@@ -5878,14 +6644,14 @@ fn handle_event(
             window_id: event_window_id,
             ..
         }) if event_window_id == window_id => {
-            let immediate = match &event {
+            let immediate = match event {
                 Event::MouseMotion { mousestate, .. } => mouse_motion_requests_immediate_repaint(
                     app.preview.active_vsync_cadence().is_some(),
                     *mousestate,
                 ),
                 _ => true,
             };
-            input.push_sdl_pointer(&event, surface.refresh_window_size());
+            input.push_sdl_pointer(event, surface.refresh_window_size());
             if immediate {
                 scheduler.mark_sdl_event();
             }
@@ -5995,6 +6761,7 @@ fn handle_window_event(
     event: WindowEvent,
     surface: &mut Sdl2WgpuSurface,
     input: &mut EguiInputState,
+    app: &mut GuiApp,
     scheduler: &mut LazyRepaintState,
 ) -> Result<bool, GuiError> {
     match event {
@@ -6022,6 +6789,9 @@ fn handle_window_event(
             scheduler.mark_sdl_event();
         }
         WindowEvent::FocusGained => {
+            if app.right_pane_owner == RightPaneOwner::PipeExample {
+                app.refresh_pipe_output_folder();
+            }
             input.set_focused(true);
             scheduler.mark_sdl_event();
         }
@@ -6121,12 +6891,12 @@ fn modifiers_from_sdl(keymod: Mod) -> Modifiers {
     }
 }
 
-fn line_color(status: LineStatus) -> egui::Color32 {
+fn line_color(visuals: &egui::Visuals, status: LineStatus) -> egui::Color32 {
     match status {
         LineStatus::Available => style::bright_blue(),
-        LineStatus::Missing => style::header_text(),
-        LineStatus::Unknown => style::body_text(),
-        LineStatus::Informational => style::body_text(),
+        LineStatus::Missing => visuals.strong_text_color(),
+        LineStatus::Unknown => visuals.text_color(),
+        LineStatus::Informational => visuals.text_color(),
     }
 }
 
@@ -6135,7 +6905,7 @@ fn draw_detail_line(ui: &mut egui::Ui, text: &str, status: LineStatus) {
         ui.label(
             RichText::new(text)
                 .size(style::metrics(ui).font(style::LINE_FONT_SIZE))
-                .color(line_color(status)),
+                .color(line_color(ui.visuals(), status)),
         );
     });
 }

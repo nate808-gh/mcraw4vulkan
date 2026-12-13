@@ -120,10 +120,11 @@ impl OpenDngHandleTable {
 //
 // GPU DNG generation is the default and CPU remains a selectable fallback. The
 // cache frame and prefetch fields configure the shared hot-window policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualFileSystemConfig {
     pub dng_backend: DngGenerationBackend,
     pub dng_vignette_mode: DngSinkVignetteMode,
+    pub custom_vignette_profile: Option<mcraw4vulkan_vignette::CustomVignetteProfile>,
     pub dng_generation_execution_policy: DngGenerationExecutionPolicy,
     pub max_cached_dng_frames: usize,
     pub prefetch_forward_frames: usize,
@@ -136,27 +137,10 @@ impl Default for VirtualFileSystemConfig {
                 backend_preference: GpuBackendPreference::VulkanOnly,
             },
             dng_vignette_mode: DngSinkVignetteMode::default(),
+            custom_vignette_profile: None,
             dng_generation_execution_policy: DngGenerationExecutionPolicy::Inflight2Default,
             max_cached_dng_frames: DEFAULT_DNG_CACHE_FRAME_CAPACITY,
             prefetch_forward_frames: DEFAULT_PREFETCH_FORWARD_FRAMES,
-        }
-    }
-}
-
-impl VirtualFileSystemConfig {
-    pub fn lower_memory() -> Self {
-        Self {
-            max_cached_dng_frames: LOWER_MEMORY_DNG_CACHE_FRAME_CAPACITY,
-            prefetch_forward_frames: LOWER_MEMORY_PREFETCH_FORWARD_FRAMES,
-            ..Self::default()
-        }
-    }
-
-    pub fn lowest_memory() -> Self {
-        Self {
-            max_cached_dng_frames: LOWEST_MEMORY_DNG_CACHE_FRAME_CAPACITY,
-            prefetch_forward_frames: LOWEST_MEMORY_PREFETCH_FORWARD_FRAMES,
-            ..Self::default()
         }
     }
 }
@@ -190,6 +174,7 @@ impl VirtualFileSystem {
             DngGenerationConfig {
                 backend: config.dng_backend,
                 vignette_mode: config.dng_vignette_mode,
+                custom_vignette_profile: config.custom_vignette_profile,
                 execution_policy: config.dng_generation_execution_policy,
             },
             config.max_cached_dng_frames,

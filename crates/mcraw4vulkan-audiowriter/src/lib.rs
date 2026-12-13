@@ -17,9 +17,7 @@
 // is always BW64 because the top-level chunk id is always "BW64" and the ds64
 // chunk is always present.
 
-use std::fs::File;
 use std::io::{self, Write};
-use std::path::Path;
 
 use mcraw4vulkan_core::AudioTrackInfo;
 use thiserror::Error;
@@ -183,46 +181,6 @@ pub struct Bw64LayoutInfo {
     pub block_align: u16,
 }
 
-// Build a complete BW64 byte buffer for interleaved signed 16-bit PCM.
-//
-// The returned bytes use a `.wav`-compatible BW64 container:
-//
-//   BW64 + WAVE
-//   ds64 chunk with 64-bit riff/data/sample counts
-//   fmt  chunk for PCM
-//   data chunk
-//   interleaved PCM payload
-//
-// For compatibility, the 32-bit size fields contain the actual size when the
-// value fits in u32, and the BW64 sentinel 0xffff_ffff only when the 64-bit ds64
-// value is required.
-pub fn bw64_pcm_s16le_bytes(
-    track: AudioTrackInfo,
-    interleaved_samples: &[i16],
-) -> Result<Vec<u8>, AudioWriteError> {
-    let description = Bw64PcmS16LeDescription::new(track);
-
-    bw64_pcm_s16le_bytes_with_description(&description, interleaved_samples)
-}
-
-// Build a complete BW64 byte buffer from a writer-facing PCM description.
-//
-// This is the preferred entry point for callers that already assembled output
-// metadata from a container/session layer. Borrowing the description avoids
-// cloning its owned metadata for ordinary writes.
-pub fn bw64_pcm_s16le_bytes_with_description(
-    description: &Bw64PcmS16LeDescription,
-    interleaved_samples: &[i16],
-) -> Result<Vec<u8>, AudioWriteError> {
-    let layout = bw64_layout_info_with_description(description, interleaved_samples.len())?;
-    let capacity = usize::try_from(layout.file_size).unwrap_or(0);
-
-    let mut output = Vec::with_capacity(capacity);
-    write_bw64_pcm_s16le_with_description(&mut output, description, interleaved_samples)?;
-
-    Ok(output)
-}
-
 // Build only the BW64 header and metadata bytes for signed 16-bit PCM.
 //
 // The returned bytes end immediately after the `data` chunk header. Callers can
@@ -249,73 +207,6 @@ pub fn bw64_pcm_s16le_header_bytes_for_sample_frames_with_description(
     Ok(output)
 }
 
-// Write a complete BW64 file to disk.
-//
-// This materializes directly to disk. Byte-buffer and header-only APIs cover
-// callers that serve complete or lazy virtual files.
-pub fn write_bw64_pcm_s16le_file(
-    path: impl AsRef<Path>,
-    track: AudioTrackInfo,
-    interleaved_samples: &[i16],
-) -> Result<Bw64LayoutInfo, AudioWriteError> {
-    let description = Bw64PcmS16LeDescription::new(track);
-
-    write_bw64_pcm_s16le_file_with_description(path, &description, interleaved_samples)
-}
-
-// Write a complete BW64 file to disk from a writer-facing PCM description.
-pub fn write_bw64_pcm_s16le_file_with_description(
-    path: impl AsRef<Path>,
-    description: &Bw64PcmS16LeDescription,
-    interleaved_samples: &[i16],
-) -> Result<Bw64LayoutInfo, AudioWriteError> {
-    let layout = bw64_layout_info_with_description(description, interleaved_samples.len())?;
-    let mut file = File::create(path)?;
-
-    write_bw64_pcm_s16le_with_description(&mut file, description, interleaved_samples)?;
-
-    Ok(layout)
-}
-
-// Write BW64 bytes to any std::io::Write sink.
-//
-// This is the shared implementation used by both byte-buffer and file output.
-pub fn write_bw64_pcm_s16le<W: Write>(
-    writer: &mut W,
-    track: AudioTrackInfo,
-    interleaved_samples: &[i16],
-) -> Result<Bw64LayoutInfo, AudioWriteError> {
-    let description = Bw64PcmS16LeDescription::new(track);
-
-    write_bw64_pcm_s16le_with_description(writer, &description, interleaved_samples)
-}
-
-// Write BW64 bytes from a writer-facing PCM description to any std::io::Write sink.
-pub fn write_bw64_pcm_s16le_with_description<W: Write>(
-    writer: &mut W,
-    description: &Bw64PcmS16LeDescription,
-    interleaved_samples: &[i16],
-) -> Result<Bw64LayoutInfo, AudioWriteError> {
-    let track = description.track;
-    let layout = bw64_layout_info_with_description(description, interleaved_samples.len())?;
-
-    writer.write_all(b"BW64")?;
-    writer.write_all(&riff_size_field(layout).to_le_bytes())?;
-    writer.write_all(b"WAVE")?;
-
-    write_ds64_chunk(writer, layout)?;
-    write_fmt_chunk(writer, track, layout)?;
-    write_ixml_chunk_if_present(writer, description)?;
-    write_chna_chunk_if_present(writer, description)?;
-    write_data_chunk_header(writer, layout)?;
-
-    for sample in interleaved_samples {
-        writer.write_all(&sample.to_le_bytes())?;
-    }
-
-    Ok(layout)
-}
-
 // Write only BW64 header and metadata chunks through the `data` chunk header.
 //
 // This is the layout-only entry point used by lazy virtual files. It does not
@@ -339,37 +230,6 @@ pub fn write_bw64_pcm_s16le_header_for_sample_frames_with_description<W: Write>(
     write_data_chunk_header(writer, layout)?;
 
     Ok(layout)
-}
-
-// Compute the exact BW64 layout without writing bytes.
-//
-// This lets FUSE compute stable file size before generating or serving a WAV.
-pub fn bw64_layout_info(
-    track: AudioTrackInfo,
-    interleaved_sample_count: usize,
-) -> Result<Bw64LayoutInfo, AudioWriteError> {
-    let description = Bw64PcmS16LeDescription::new(track);
-
-    bw64_layout_info_with_description(&description, interleaved_sample_count)
-}
-
-// Compute the exact BW64 layout from a writer-facing PCM description.
-pub fn bw64_layout_info_with_description(
-    description: &Bw64PcmS16LeDescription,
-    interleaved_sample_count: usize,
-) -> Result<Bw64LayoutInfo, AudioWriteError> {
-    let track = description.track;
-    validate_track(track)?;
-
-    let channels_usize = usize::from(track.channels);
-
-    if (interleaved_sample_count / channels_usize) * channels_usize != interleaved_sample_count {
-        return Err(AudioWriteError::InvalidInterleavedSampleCount);
-    }
-
-    let sample_frames = u64::try_from(interleaved_sample_count / channels_usize)
-        .map_err(|_| AudioWriteError::AudioByteCountOverflow)?;
-    bw64_layout_info_for_sample_frames_with_description(description, sample_frames)
 }
 
 // Compute the exact BW64 layout from a sample-frame count without requiring the

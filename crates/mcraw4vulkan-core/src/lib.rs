@@ -29,7 +29,8 @@ pub use types::{
     AudioSampleRange, AudioTrackInfo, BayerPattern, BlockEncoding, ClipId, ClipTimingInfo,
     ContainerFlavor, DecodeBackend, FrameDimensions, FrameNumber, FramePayloadLayout, FrameRate,
     GeometryLayoutGuess, GeometryRecoveryReason, McrawClipInfo, MetadataHeader,
-    ResolvedFrameGeometry, TimelineFrameRateSource, Type7GeometryEvidence, read_metadata_header,
+    ResolvedFrameGeometry, SensorRegistration, TimelineFrameRateSource, Type6Layout,
+    Type7GeometryEvidence, read_metadata_header,
 };
 
 pub use types::geometry_evidence_identity;

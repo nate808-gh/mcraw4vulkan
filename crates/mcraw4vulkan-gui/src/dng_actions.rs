@@ -6,6 +6,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mcraw4vulkan::dng_mount::DngVignetteSnapshot;
+
 use crate::gui_process::configure_gui_process;
 use crate::gui_settings::{DecodeMode, OptimizerProfile};
 
@@ -15,11 +17,12 @@ const EXIT_CLEANUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DNG_PROCESS_OUTPUT_TAIL_LINES: usize = 8;
 const DNG_PROCESS_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DngCliFlags {
     pub decode: DecodeMode,
     pub vignette: bool,
     pub optimizer_profile: OptimizerProfile,
+    pub custom_vignette: Option<DngVignetteSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +32,7 @@ pub struct DngCommandSpec {
 }
 
 impl DngCommandSpec {
-    pub fn mount(program: PathBuf, flags: DngCliFlags, input_path: &Path) -> Self {
+    pub fn mount(program: PathBuf, flags: &DngCliFlags, input_path: &Path) -> Self {
         let mut args = Vec::with_capacity(5);
         args.push(OsString::from("dng"));
         args.push(OsString::from(match flags.decode {
@@ -42,6 +45,10 @@ impl DngCommandSpec {
             "--no-vig-correction"
         }));
         args.push(OsString::from(flags.optimizer_profile.cli_flag()));
+        if let Some(profile) = &flags.custom_vignette {
+            args.push(OsString::from("--custom-vignette-map"));
+            args.push(profile.path().as_os_str().to_owned());
+        }
         args.push(input_path.as_os_str().to_os_string());
         Self { program, args }
     }
@@ -170,6 +177,7 @@ struct DngMountProcess {
     process: ProcessHandle,
     output: DngProcessOutputReader,
     output_tail: Vec<String>,
+    pending_custom_vignette: Option<DngVignetteSnapshot>,
     mount_path: Option<PathBuf>,
     active: bool,
     stopping: bool,
@@ -312,6 +320,7 @@ impl DngProcessController {
         entry_id: u64,
         display_name: String,
         spec: &DngCommandSpec,
+        pending_custom_vignette: Option<DngVignetteSnapshot>,
     ) -> Result<(), String> {
         if self.has_mount_for_entry(entry_id) {
             return Err("DNG is already mounted for this row.".to_string());
@@ -323,6 +332,7 @@ impl DngProcessController {
             process,
             output,
             output_tail: Vec::new(),
+            pending_custom_vignette,
             mount_path: None,
             active: false,
             stopping: false,
@@ -414,6 +424,7 @@ impl DngProcessController {
                         && self.mounts[index].mount_path.is_some() =>
                 {
                     self.mounts[index].active = true;
+                    self.mounts[index].pending_custom_vignette = None;
                     events.push(DngProcessEvent::MountBecameActive {
                         entry_id: self.mounts[index].entry_id,
                         display_name: self.mounts[index].display_name.clone(),

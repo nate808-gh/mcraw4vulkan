@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 rust-version.workspace = true
 publish = false
@@ -17,4 +16,3 @@ workspace = true
 thiserror.workspace = true
 mcraw4vulkan-core = { path = "../mcraw4vulkan-core" }
 mcraw4vulkan-mcrawcontainer = { path = "../mcraw4vulkan-mcrawcontainer" }
-anyhow = "1.0.102"

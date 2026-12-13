@@ -547,24 +547,13 @@ fn results_block_start(text: &str) -> Option<usize> {
         .then_some(search_start)
 }
 
-pub fn append_bounded_output(buffer: &mut String, text: &str, limit: usize) {
-    buffer.push_str(text);
-    if !text.ends_with('\n') {
-        buffer.push('\n');
-    }
-    if buffer.len() > limit {
-        let keep_from = buffer.len().saturating_sub(limit);
-        let keep_from = buffer[keep_from..]
-            .find('\n')
-            .map_or(keep_from, |offset| keep_from + offset + 1);
-        buffer.replace_range(..keep_from, "");
-    }
-}
-
 fn append_bounded_text(buffer: &mut String, text: &str, limit: usize) {
     buffer.push_str(text);
     if buffer.len() > limit {
-        let keep_from = buffer.len().saturating_sub(limit);
+        let mut keep_from = buffer.len() - limit;
+        while !buffer.is_char_boundary(keep_from) {
+            keep_from += 1;
+        }
         let keep_from = buffer[keep_from..]
             .find('\n')
             .map_or(keep_from, |offset| keep_from + offset + 1);

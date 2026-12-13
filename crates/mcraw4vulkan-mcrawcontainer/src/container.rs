@@ -14,7 +14,7 @@ use crate::frame_metadata::FrameMetadata;
 use crate::index::ClipIndex;
 use crate::parser::{ParsedAudioChunk, ParsedClip, parse_clip, parse_clip_for_display};
 use crate::payload::PayloadSpan;
-use crate::timing::{AudioChunkTimingInfo, AudioSyncInfo, VideoFrameRateInfo};
+use crate::timing::{AudioSyncInfo, VideoFrameRateInfo};
 
 // Opened .mcraw container with typed metadata, an index, and random-access
 // payload helpers. Decode crates build CPU/GPU work on top of this boundary.
@@ -102,27 +102,9 @@ impl McrawContainer {
                 projected = projection;
                 &projected
             };
-            let layout = metadata
-                .payload_layout()
-                .map_err(|e| McrawContainerError::UnsupportedFormat(e.to_string()))?;
-            let evidence = match layout {
-                mcraw4vulkan_core::FramePayloadLayout::CompressedRawcodecType7 => Some(
-                    self.parsed_clip
-                        .read_type7_geometry(index, metadata.dimensions)?,
-                ),
-                mcraw4vulkan_core::FramePayloadLayout::BinnedRaw16Type6 { .. } => None,
-            };
-            let geometry = metadata
-                .resolve_output_geometry(
-                    evidence,
-                    metadata.origin_zero_mapping
-                        && self
-                            .container_metadata
-                            .sensor_arrangement
-                            .bayer_pattern()
-                            .is_some(),
-                )
-                .map_err(|e| McrawContainerError::InvalidMetadata(format!("frame {index}: {e}")))?;
+            let geometry =
+                self.parsed_clip
+                    .frame_geometry(index, metadata, &self.container_metadata)?;
             if let Some(first) = resolved.first() {
                 if first.declared != geometry.declared
                     || first.effective != geometry.effective
@@ -467,6 +449,11 @@ impl McrawContainer {
         &self.index.clip_info
     }
 
+    /// Validated physical records underlying this container.
+    pub fn parsed_clip(&self) -> &ParsedClip {
+        &self.parsed_clip
+    }
+
     pub fn frame_count(&self) -> usize {
         self.index.frame_count()
     }
@@ -485,10 +472,6 @@ impl McrawContainer {
 
     pub fn audio_sync_info(&self) -> Option<AudioSyncInfo> {
         self.audio_sync_info
-    }
-
-    pub fn audio_chunk_timing_info(&self) -> AudioChunkTimingInfo {
-        build_audio_chunk_timing_info(&self.index.audio_chunks)
     }
 
     pub fn container_metadata(&self) -> &ContainerMetadata {
@@ -618,19 +601,6 @@ impl McrawContainer {
         self.audio_payload_span(chunk_index)?;
         self.parsed_clip
             .read_audio_chunk_payload_into(chunk_index, output)
-    }
-
-    pub fn read_audio_payload(&self, chunk_index: usize) -> Result<Vec<u8>, McrawContainerError> {
-        let span = self.audio_payload_span(chunk_index)?;
-        let capacity = usize::try_from(span.len).map_err(|_| {
-            McrawContainerError::InvalidPayloadSpan(
-                "audio payload length overflows usize".to_string(),
-            )
-        })?;
-
-        let mut payload = Vec::with_capacity(capacity);
-        self.read_audio_payload_into(chunk_index, &mut payload)?;
-        Ok(payload)
     }
 
     fn parse_frame_metadata_at_index(
@@ -967,65 +937,6 @@ fn build_audio_sync_info(
         sample_frames_to_insert_silence,
         sync_is_within_one_second,
     })
-}
-
-fn build_audio_chunk_timing_info(audio_chunks: &[AudioChunkEntry]) -> AudioChunkTimingInfo {
-    let chunk_count = audio_chunks.len();
-    let first_start_sample = audio_chunks.first().map(|chunk| chunk.start_sample);
-    let last_end_sample = audio_chunks.last().and_then(|chunk| {
-        chunk
-            .start_sample
-            .checked_add(u64::from(chunk.sample_count))
-    });
-
-    let mut timestamped_chunk_count = 0usize;
-    let mut first_timestamp_ns = None;
-    let mut last_timestamp_ns = None;
-    let mut previous_timestamp_ns = None;
-    let mut min_timestamp_delta_ns: Option<i128> = None;
-    let mut max_timestamp_delta_ns: Option<i128> = None;
-
-    for chunk in audio_chunks {
-        let Some(timestamp_ns) = chunk.timestamp_ns else {
-            continue;
-        };
-
-        timestamped_chunk_count += 1;
-        first_timestamp_ns.get_or_insert(timestamp_ns);
-
-        if let Some(previous) = previous_timestamp_ns {
-            let delta = i128::from(timestamp_ns) - i128::from(previous);
-
-            min_timestamp_delta_ns = Some(match min_timestamp_delta_ns {
-                Some(current) => current.min(delta),
-                None => delta,
-            });
-            max_timestamp_delta_ns = Some(match max_timestamp_delta_ns {
-                Some(current) => current.max(delta),
-                None => delta,
-            });
-        }
-
-        previous_timestamp_ns = Some(timestamp_ns);
-        last_timestamp_ns = Some(timestamp_ns);
-    }
-
-    let timestamp_span_ns = match (first_timestamp_ns, last_timestamp_ns) {
-        (Some(first), Some(last)) => Some(i128::from(last) - i128::from(first)),
-        _ => None,
-    };
-
-    AudioChunkTimingInfo {
-        chunk_count,
-        timestamped_chunk_count,
-        first_timestamp_ns,
-        last_timestamp_ns,
-        timestamp_span_ns,
-        min_timestamp_delta_ns,
-        max_timestamp_delta_ns,
-        first_start_sample,
-        last_end_sample,
-    }
 }
 
 fn round_ns_to_sample_frames(abs_ns: u128, sample_rate_hz: u32) -> Option<u64> {
